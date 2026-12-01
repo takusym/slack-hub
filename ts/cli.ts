@@ -135,6 +135,7 @@ import {
   savedDelete,
   savedList,
   savedUpdate,
+  enableReadCache,
 } from "./slack.ts";
 import { isDone, messagePermalink, parseSavedItems, sortTodos, TODO_FILTERS, todoStatus, type TodoFilter, type TodoItem } from "./slackTodos.ts";
 import {
@@ -1466,11 +1467,8 @@ async function selfIdentity(token: string, cookie?: string): Promise<Self | null
  *  needs it for the unreplied guard as well as the gate) — a command must never
  *  pay for more than one lookup. */
 function selfLookup(token: string, cookie?: string): () => Promise<Self | null> {
-  let cache: Self | null | undefined;
-  return async () => {
-    if (cache === undefined) cache = await selfIdentity(token, cookie);
-    return cache;
-  };
+  let pending: Promise<Self | null> | undefined;
+  return () => pending ??= selfIdentity(token, cookie);
 }
 
 /** Who is sending, captured once per write: the Slack `metadata` to attach to
@@ -1532,7 +1530,7 @@ function fromLine(self: Self | null, opts: { asBot?: boolean | undefined; pad?: 
  *  "2026-06-11 08:05 @handle: head…". `headLen` bounds the text preview. */
 async function threadMsgLine(token: string, m: Record<string, Json>, headLen = 60, cookie?: string): Promise<string> {
   const author = typeof m.user === "string"
-    ? await userName(token, m.user, cookie)
+    ? (process.stdout.isTTY ? await userName(token, m.user, cookie) : m.user)
     : typeof m.username === "string"
     ? m.username
     : "?";
@@ -2478,11 +2476,21 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
   // Identity of the token that will actually post — the bot token under
   // --as-bot, the user token otherwise.
   const getSelf = selfLookup(token, cookie);
+  const selfPending = getSelf();
 
   let channelId: string;
   if (args.channelId) channelId = args.channelId;
   else if (args.userId) channelId = await openDm(token, args.userId, cookie);
   else channelId = await resolveChannel(token, ref, cookie);
+
+  // Independent metadata and context requests overlap mention processing.
+  // The shared lookup cache collapses DM metadata/identity reads below.
+  const recipientTzPending = recipientTzFor(token, channelId, cookie);
+  const destPending = args.code === undefined ? destLabel(token, channelId, ref, cookie) : undefined;
+  const contextPending = (threadTs
+    ? replies(token, channelId, threadTs, 100, cookie)
+    : history(token, channelId, 1, undefined, undefined, cookie)
+  ).catch(() => null);
 
   // Self-DM footgun: Slack never notifies you about a message you sent, so a DM
   // to yourself is delivered and then silently never surfaces — the worst shape
@@ -2490,7 +2498,7 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
   // so it fires however the DM was addressed: @me, a handle, a display name,
   // --user-id, --channel-id, or a permalink. --as-bot is exempt: that posts as
   // the app, a different identity, which does notify you.
-  if (!args.asBot && await isSelfDmChannel(token, channelId, (await getSelf())?.userId, cookie)) {
+  if (!args.asBot && await isSelfDmChannel(token, channelId, (await selfPending)?.userId, cookie)) {
     console.error(
       `Warning: "${args.target}" is a DM to yourself — Slack will NOT notify you of your own message.\n` +
       `  To reach yourself with a notification, send as the bot:  slack send '${args.target}' '...' --as-bot`,
@@ -2557,7 +2565,7 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
       // Fetch a generous window and preview its tail. conversations.replies is
       // oldest-first from the parent, so a very long thread's true tail may lie
       // beyond this window — 100 covers essentially all real threads.
-      const resp = (await replies(token, channelId, threadTs, 100, cookie)) as Record<string, Json>;
+      const resp = (await contextPending) as Record<string, Json>;
       threadMsgs = asArray(resp.messages).map(asRecord);
       const lastMsg = threadMsgs[threadMsgs.length - 1];
       // Bind the hash to the thread's most recent message: if someone replies
@@ -2571,7 +2579,7 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
     }
   } else {
     try {
-      const ctx = (await history(token, channelId, 1, undefined, undefined, cookie)) as Record<string, Json>;
+      const ctx = (await contextPending) as Record<string, Json>;
       // limit=1 already narrows this to exactly the channel's true last message
       // (subtype or not) — take it raw for the ownership check below. The
       // subtype filter is only for the human-readable preview text/author: it
@@ -2683,20 +2691,22 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
   const self = await getSelf();
   // Resolved before the gate so the clock can name the recipient's zone. DM
   // only; null means "unknown" and the label says so rather than guessing.
-  const recipientTz = await recipientTzFor(token, channelId, cookie);
+  const recipientTz = await recipientTzPending;
   const code = safetyCode(channelId, threadTs ?? "", lastText, message, self?.userId ?? "");
 
   if (args.code !== code) {
-    const dest = await destLabel(token, channelId, ref, cookie);
+    const dest = await (destPending ?? destLabel(token, channelId, ref, cookie));
     const from = fromLine(self, { asBot: args.asBot });
     if (threadTs) {
-      const parentLine = await threadParentLine(token, threadTs, threadMsgs, cookie);
       // Preview the tail of the thread (up to 3 most recent messages) so the
       // sender can see what's already been said and avoid repeating it.
       const recent = threadMsgs.slice(-3);
-      const recentLines = recent.length
-        ? await Promise.all(recent.map(async (m) => `  ${await threadMsgLine(token, m, 60, cookie)}`))
-        : ["  (thread context unavailable)"];
+      const [parentLine, recentLines] = await Promise.all([
+        threadParentLine(token, threadTs, threadMsgs, cookie),
+        recent.length
+          ? Promise.all(recent.map(async (m) => `  ${await threadMsgLine(token, m, 60, cookie)}`))
+          : Promise.resolve(["  (thread context unavailable)"]),
+      ]);
       requireCode(args.code, code, [
         `--- Recent messages in thread ----------------`,
         ...recentLines,
@@ -6120,6 +6130,10 @@ async function main(): Promise<void> {
     await cmdTodoLs(tok(argv), opts);
   };
 
+  // One command asks the same lookups several times (gate, guards, preview).
+  enableReadCache();
+  if (hubEnv("TIMING") === "1") process.on("exit", () => console.error(`slack-hub timing: ${(performance.now() / 1000).toFixed(2)}s exit`));
+
   // `slack @<who> <command> …`: act as a named identity (ts/identity.ts).
   const { who, rest: cliArgs } = splitWho(hideBin(process.argv));
   let whoKind: "bot" | "user" | undefined;
@@ -6130,6 +6144,76 @@ async function main(): Promise<void> {
       process.exit(2);
     }
     whoKind = r.kind;
+  }
+
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv.includes("--async") && !rawArgv.includes("--help") && !rawArgv.includes("-h")) {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const os = await import("node:os");
+    const { spawn } = await import("node:child_process");
+    let callback: string | null = null;
+    const forwardArgs: string[] = [];
+    for (let i = 0; i < rawArgv.length; i++) {
+      const a = rawArgv[i]!;
+      if (a === "--async") continue;
+      if (a === "--async-callback" && i + 1 < rawArgv.length) {
+        callback = rawArgv[++i]!;
+        continue;
+      }
+      if (a.startsWith("--async-callback=")) {
+        callback = a.slice("--async-callback=".length);
+        continue;
+      }
+      forwardArgs.push(a);
+    }
+    const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobsDir = path.join(os.homedir(), ".local", "state", "slack-post", "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const lastFailedFile = path.join(os.homedir(), ".local", "state", "slack-post", "last-failed.json");
+    let lastFailed: Record<string, unknown> | undefined;
+    if (fs.existsSync(lastFailedFile)) {
+      try { lastFailed = JSON.parse(fs.readFileSync(lastFailedFile, "utf8")); } catch {}
+    }
+    const inFlight: { jobId: string; status: string; target?: string }[] = [];
+    try {
+      for (const f of fs.readdirSync(jobsDir)) {
+        if (!f.endsWith(".json")) continue;
+        try {
+          const j = JSON.parse(fs.readFileSync(path.join(jobsDir, f), "utf8"));
+          if (j.status === "queued" || j.status === "running") {
+            inFlight.push({ jobId: j.jobId, status: j.status, target: j.target });
+          }
+        } catch {}
+      }
+    } catch {}
+    const jobFile = path.join(jobsDir, `${jobId}.json`);
+    const job = {
+      jobId,
+      status: "queued",
+      target: forwardArgs.join(" "),
+      createdAt: new Date().toISOString(),
+      callback,
+      forwardArgs,
+    };
+    fs.writeFileSync(jobFile, JSON.stringify(job, null, 2));
+    const worker = spawn(process.execPath, [process.argv[1]!, "_post-worker", jobFile], {
+      detached: true,
+      stdio: "ignore",
+    });
+    worker.unref();
+    if (forwardArgs.includes("--json")) {
+      console.log(JSON.stringify({ ok: true, queued: true, jobId, statusFile: jobFile, ...(lastFailed ? { lastFailed } : {}), ...(inFlight.length ? { inFlight } : {}) }));
+    } else {
+      if (lastFailed) {
+        console.error(`⚠ Last post failed (job: ${lastFailed.jobId}, target: ${lastFailed.target}): ${lastFailed.error}`);
+      }
+      if (inFlight.length) {
+        console.error(`⏳ In-flight posts (${inFlight.length}): ${inFlight.map((j) => `${j.jobId}[${j.status}]`).join(", ")}`);
+      }
+      console.log(`✓ Queued (job: ${jobId}) · check: slack post-status ${jobId}`);
+    }
+    return;
   }
 
   await yargs(cliArgs)
@@ -6693,6 +6777,165 @@ async function main(): Promise<void> {
           }
         }
         await runSend(argv);
+      },
+    )
+    .command(
+      "post <target> <message>",
+      "Async send (like Windows PostMessage): queues send in background and returns immediately with a job ID",
+      (y) => y
+        .positional("target", { type: "string", demandOption: true, describe: "#chan, @user, #chan:thread_ts, or permalink" })
+        .positional("message", { type: "string", demandOption: true, describe: "Message text, or - to read stdin" })
+        .option("code", { type: "string", describe: "Safety hash to confirm send" })
+        .option("allow-url-adjacent", { type: "boolean", default: false })
+        .option("fix-urls", { type: "boolean", default: false })
+        .option("channel-id", { type: "string" })
+        .option("user-id", { type: "string" })
+        .option("as-bot", { type: "boolean", default: false })
+        .option("broadcast", { type: "boolean", default: false })
+        .option("mentions", { type: "boolean", default: true })
+        .option("to", { type: "string" })
+        .option("any-thread", { type: "boolean", default: false })
+        .option("callback", { type: "string", describe: "Shell command to run on completion/failure (receives SLACK_POST_JOB_ID, SLACK_POST_STATUS, SLACK_POST_TS, SLACK_POST_PERMALINK, SLACK_POST_ERROR)" })
+        .option("json", { type: "boolean", default: false, describe: "Print JSON: {ok, queued, jobId, statusFile}" }),
+      async (argv) => {
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+        const os = await import("node:os");
+        const { spawn } = await import("node:child_process");
+        const msgText = argv.message === "-" ? fs.readFileSync(0, "utf8") : argv.message!;
+        const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const jobsDir = path.join(os.homedir(), ".local", "state", "slack-post", "jobs");
+        fs.mkdirSync(jobsDir, { recursive: true });
+        const lastFailedFile = path.join(os.homedir(), ".local", "state", "slack-post", "last-failed.json");
+        let lastFailed: Record<string, unknown> | undefined;
+        if (fs.existsSync(lastFailedFile)) {
+          try {
+            lastFailed = JSON.parse(fs.readFileSync(lastFailedFile, "utf8"));
+          } catch {}
+        }
+        const inFlight: { jobId: string; status: string; target: string }[] = [];
+        try {
+          for (const f of fs.readdirSync(jobsDir)) {
+            if (!f.endsWith(".json")) continue;
+            try {
+              const j = JSON.parse(fs.readFileSync(path.join(jobsDir, f), "utf8"));
+              if (j.status === "queued" || j.status === "running") {
+                inFlight.push({ jobId: j.jobId, status: j.status, target: j.target });
+              }
+            } catch {}
+          }
+        } catch {}
+        const jobFile = path.join(jobsDir, `${jobId}.json`);
+        const forwardArgs: string[] = ["send", argv.target!, msgText, "--json"];
+        if (argv.code) forwardArgs.push("--code", argv.code);
+        if (argv["allow-url-adjacent"]) forwardArgs.push("--allow-url-adjacent");
+        if (argv["fix-urls"]) forwardArgs.push("--fix-urls");
+        if (argv["channel-id"]) forwardArgs.push("--channel-id", argv["channel-id"]);
+        if (argv["user-id"]) forwardArgs.push("--user-id", argv["user-id"]);
+        if (argv["as-bot"]) forwardArgs.push("--as-bot");
+        if (argv.broadcast) forwardArgs.push("--broadcast");
+        if (argv.mentions === false) forwardArgs.push("--no-mentions");
+        if (argv.to) forwardArgs.push("--to", argv.to);
+        if (argv["any-thread"]) forwardArgs.push("--any-thread");
+        const job = {
+          jobId,
+          status: "queued",
+          target: argv.target,
+          createdAt: new Date().toISOString(),
+          callback: argv.callback ?? null,
+          forwardArgs,
+        };
+        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2));
+        const worker = spawn(process.execPath, [process.argv[1]!, "_post-worker", jobFile], {
+          detached: true,
+          stdio: "ignore",
+        });
+        worker.unref();
+        if (argv.json) {
+          console.log(JSON.stringify({ ok: true, queued: true, jobId, statusFile: jobFile, ...(lastFailed ? { lastFailed } : {}), ...(inFlight.length ? { inFlight } : {}) }));
+        } else {
+          if (lastFailed) {
+            console.error(`⚠ Last post failed (job: ${lastFailed.jobId}, target: ${lastFailed.target}): ${lastFailed.error}`);
+          }
+          if (inFlight.length) {
+            console.error(`⏳ In-flight posts (${inFlight.length}): ${inFlight.map((j) => `${j.jobId}[${j.status}]`).join(", ")}`);
+          }
+          console.log(`✓ Queued (job: ${jobId}) · check: slack post-status ${jobId}`);
+        }
+      },
+    )
+    .command(
+      "post-status <jobId>",
+      "Check status of an async `slack post` job",
+      (y) => y
+        .positional("jobId", { type: "string", demandOption: true })
+        .option("json", { type: "boolean", default: false }),
+      async (argv) => {
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+        const os = await import("node:os");
+        const jobFile = path.join(os.homedir(), ".local", "state", "slack-post", "jobs", `${argv.jobId}.json`);
+        if (!fs.existsSync(jobFile)) {
+          console.error(`Error: job not found: ${argv.jobId}`);
+          process.exit(1);
+        }
+        const data = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+        if (argv.json) {
+          console.log(JSON.stringify(data));
+        } else {
+          console.log(`job=${data.jobId} status=${data.status}${data.permalink ? ` permalink=${data.permalink}` : ""}${data.error ? ` error=${data.error}` : ""}`);
+        }
+      },
+    )
+    .command(
+      "_post-worker <jobFile>",
+      false,
+      (y) => y.positional("jobFile", { type: "string", demandOption: true }),
+      async (argv) => {
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+        const { spawnSync } = await import("node:child_process");
+        const jobFile = argv.jobFile!;
+        const lastFailedFile = path.join(path.dirname(path.dirname(jobFile)), "last-failed.json");
+        const job = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+        job.status = "running";
+        job.startedAt = new Date().toISOString();
+        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2));
+        const res = spawnSync(process.execPath, [process.argv[1]!, ...job.forwardArgs], { encoding: "utf8" });
+        job.finishedAt = new Date().toISOString();
+        if (res.status === 0) {
+          try {
+            const out = JSON.parse(res.stdout.trim().split("\n").pop() || "{}");
+            job.status = "done";
+            job.ts = out.ts;
+            job.permalink = out.permalink;
+          } catch {
+            job.status = "done";
+          }
+          try { fs.unlinkSync(lastFailedFile); } catch {}
+        } else {
+          job.status = "failed";
+          job.error = (res.stderr || res.stdout || `exit ${res.status}`).trim().slice(-500);
+          fs.writeFileSync(lastFailedFile, JSON.stringify({
+            jobId: job.jobId,
+            target: job.target,
+            error: job.error,
+            finishedAt: job.finishedAt,
+          }, null, 2));
+        }
+        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2));
+        if (job.callback) {
+          spawnSync("bash", ["-lc", job.callback], {
+            env: {
+              ...process.env,
+              SLACK_POST_JOB_ID: job.jobId,
+              SLACK_POST_STATUS: job.status,
+              SLACK_POST_TS: job.ts || "",
+              SLACK_POST_PERMALINK: job.permalink || "",
+              SLACK_POST_ERROR: job.error || "",
+            },
+          });
+        }
       },
     )
     .command(
