@@ -6218,7 +6218,7 @@ async function main(): Promise<void> {
       if (inFlight.length) {
         console.error(`⏳ In-flight posts (${inFlight.length}): ${inFlight.map((j) => `${j.jobId}[${j.status}]`).join(", ")}`);
       }
-      console.log(`✓ Queued (job: ${jobId}) · check: slack post-status ${jobId}`);
+      console.log(`✓ Queued (job: ${jobId}) · check: slack jobs ${jobId}`);
     }
     return;
   }
@@ -6787,111 +6787,47 @@ async function main(): Promise<void> {
       },
     )
     .command(
-      "post <target> <message>",
-      "Async send (like Windows PostMessage): queues send in background and returns immediately with a job ID",
+      "jobs [jobId]",
+      "Background `--async` sends: list recent jobs, or show one (status, permalink, error output)",
       (y) => y
-        .positional("target", { type: "string", demandOption: true, describe: "#chan, @user, #chan:thread_ts, or permalink" })
-        .positional("message", { type: "string", demandOption: true, describe: "Message text, or - to read stdin" })
-        .option("code", { type: "string", describe: "Safety hash to confirm send" })
-        .option("allow-url-adjacent", { type: "boolean", default: false })
-        .option("fix-urls", { type: "boolean", default: false })
-        .option("channel-id", { type: "string" })
-        .option("user-id", { type: "string" })
-        .option("as-bot", { type: "boolean", default: false })
-        .option("broadcast", { type: "boolean", default: false })
-        .option("mentions", { type: "boolean", default: true })
-        .option("to", { type: "string" })
-        .option("any-thread", { type: "boolean", default: false })
-        .option("callback", { type: "string", describe: "Shell command to run on completion/failure (receives SLACK_POST_JOB_ID, SLACK_POST_STATUS, SLACK_POST_TS, SLACK_POST_PERMALINK, SLACK_POST_ERROR)" })
-        .option("json", { type: "boolean", default: false, describe: "Print JSON: {ok, queued, jobId, statusFile}" }),
-      async (argv) => {
-        const fs = await import("node:fs");
-        const path = await import("node:path");
-        const os = await import("node:os");
-        const { spawn } = await import("node:child_process");
-        const msgText = argv.message === "-" ? fs.readFileSync(0, "utf8") : argv.message!;
-        const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-        const jobsDir = path.join(os.homedir(), ".local", "state", "slack-post", "jobs");
-        fs.mkdirSync(jobsDir, { recursive: true });
-        const lastFailedFile = path.join(os.homedir(), ".local", "state", "slack-post", "last-failed.json");
-        let lastFailed: Record<string, unknown> | undefined;
-        if (fs.existsSync(lastFailedFile)) {
-          try {
-            lastFailed = JSON.parse(fs.readFileSync(lastFailedFile, "utf8"));
-          } catch {}
-        }
-        const inFlight: { jobId: string; status: string; target: string }[] = [];
-        try {
-          for (const f of fs.readdirSync(jobsDir)) {
-            if (!f.endsWith(".json")) continue;
-            try {
-              const j = JSON.parse(fs.readFileSync(path.join(jobsDir, f), "utf8"));
-              if (j.status === "queued" || j.status === "running") {
-                inFlight.push({ jobId: j.jobId, status: j.status, target: j.target });
-              }
-            } catch {}
-          }
-        } catch {}
-        const jobFile = path.join(jobsDir, `${jobId}.json`);
-        const forwardArgs: string[] = ["send", argv.target!, msgText, "--json"];
-        if (argv.code) forwardArgs.push("--code", argv.code);
-        if (argv["allow-url-adjacent"]) forwardArgs.push("--allow-url-adjacent");
-        if (argv["fix-urls"]) forwardArgs.push("--fix-urls");
-        if (argv["channel-id"]) forwardArgs.push("--channel-id", argv["channel-id"]);
-        if (argv["user-id"]) forwardArgs.push("--user-id", argv["user-id"]);
-        if (argv["as-bot"]) forwardArgs.push("--as-bot");
-        if (argv.broadcast) forwardArgs.push("--broadcast");
-        if (argv.mentions === false) forwardArgs.push("--no-mentions");
-        if (argv.to) forwardArgs.push("--to", argv.to);
-        if (argv["any-thread"]) forwardArgs.push("--any-thread");
-        const job = {
-          jobId,
-          status: "queued",
-          target: argv.target,
-          createdAt: new Date().toISOString(),
-          callback: argv.callback ?? null,
-          forwardArgs,
-          ...(who ? { who } : {}),
-        };
-        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2), { mode: 0o600 });
-        const worker = spawn(process.execPath, [process.argv[1]!, "_post-worker", jobFile], {
-          detached: true,
-          stdio: "ignore",
-        });
-        worker.unref();
-        if (argv.json) {
-          console.log(JSON.stringify({ ok: true, queued: true, jobId, statusFile: jobFile, ...(lastFailed ? { lastFailed } : {}), ...(inFlight.length ? { inFlight } : {}) }));
-        } else {
-          if (lastFailed) {
-            console.error(`⚠ Last post failed (job: ${lastFailed.jobId}, target: ${lastFailed.target}): ${lastFailed.error}`);
-          }
-          if (inFlight.length) {
-            console.error(`⏳ In-flight posts (${inFlight.length}): ${inFlight.map((j) => `${j.jobId}[${j.status}]`).join(", ")}`);
-          }
-          console.log(`✓ Queued (job: ${jobId}) · check: slack post-status ${jobId}`);
-        }
-      },
-    )
-    .command(
-      "post-status <jobId>",
-      "Check status of an async `slack post` job",
-      (y) => y
-        .positional("jobId", { type: "string", demandOption: true })
+        .positional("jobId", { type: "string", describe: "A job id from `--async`; omit to list recent jobs" })
+        .option("limit", { type: "number", default: 20, describe: "Jobs to list" })
         .option("json", { type: "boolean", default: false }),
       async (argv) => {
         const fs = await import("node:fs");
         const path = await import("node:path");
         const os = await import("node:os");
-        const jobFile = path.join(os.homedir(), ".local", "state", "slack-post", "jobs", `${argv.jobId}.json`);
-        if (!fs.existsSync(jobFile)) {
-          console.error(`Error: job not found: ${argv.jobId}`);
-          process.exit(1);
+        const jobsDir = path.join(os.homedir(), ".local", "state", "slack-post", "jobs");
+        type Job = { jobId: string; status: string; target?: string; createdAt?: string; startedAt?: string; finishedAt?: string; permalink?: string; error?: string; who?: string };
+        if (argv.jobId) {
+          const jobFile = path.join(jobsDir, `${argv.jobId}.json`);
+          if (!/^[0-9a-z-]+$/.test(argv.jobId) || !fs.existsSync(jobFile)) {
+            console.error(`Error: job not found: ${argv.jobId} (list them: slack jobs)`);
+            process.exit(1);
+          }
+          const j = JSON.parse(fs.readFileSync(jobFile, "utf8")) as Job & { stdin?: string };
+          delete j.stdin;
+          if (argv.json) { console.log(JSON.stringify(j)); return; }
+          console.log(`job ${j.jobId}: ${j.status}${j.who ? ` as @${j.who}` : ""}`);
+          console.log(`  command: slack ${stripTerminalControls(j.target ?? "")}`);
+          for (const k of ["createdAt", "startedAt", "finishedAt", "permalink"] as const) if (j[k]) console.log(`  ${k}: ${j[k]}`);
+          if (j.error) console.log(`  output:\n${stripTerminalControls(j.error).split("\n").map((l) => `    ${l}`).join("\n")}`);
+          return;
         }
-        const data = JSON.parse(fs.readFileSync(jobFile, "utf8"));
-        if (argv.json) {
-          console.log(JSON.stringify(data));
-        } else {
-          console.log(`job=${data.jobId} status=${data.status}${data.permalink ? ` permalink=${data.permalink}` : ""}${data.error ? ` error=${data.error}` : ""}`);
+        let jobs: Job[] = [];
+        try {
+          for (const f of fs.readdirSync(jobsDir)) {
+            if (!f.endsWith(".json")) continue;
+            try { jobs.push(JSON.parse(fs.readFileSync(path.join(jobsDir, f), "utf8")) as Job); } catch { /* half-written */ }
+          }
+        } catch { /* no jobs yet */ }
+        jobs = jobs.sort((x, y) => (y.createdAt ?? "").localeCompare(x.createdAt ?? "")).slice(0, Math.max(1, argv.limit));
+        if (argv.json) { for (const j of jobs) console.log(JSON.stringify({ jobId: j.jobId, status: j.status, createdAt: j.createdAt, finishedAt: j.finishedAt, permalink: j.permalink, error: j.error })); return; }
+        if (!jobs.length) { console.log("No --async jobs yet."); return; }
+        for (const j of jobs) {
+          const when = (j.createdAt ?? "").replace("T", " ").slice(0, 19);
+          const what = j.status === "done" ? j.permalink ?? "" : j.status === "failed" ? (j.error ?? "").split("\n").pop() ?? "" : "";
+          console.log(`${when}  ${j.jobId}  ${j.status.padEnd(7)}  ${stripTerminalControls(what).slice(0, 120)}`);
         }
       },
     )

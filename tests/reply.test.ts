@@ -387,6 +387,11 @@ describe("slack @<who>, and the agent trap (CLI)", { timeout: 90_000 }, () => {
     const post = mock.requests.slice(before).find((r) => r.method === "chat.postMessage");
     expect(String(post?.headers.authorization ?? "")).toBe(`Bearer ${fakeBot}`);
     expect(String(post?.body ?? "")).toContain(text);
+    const one = await run(["jobs", jobId!], idDir());
+    expect(one.stdout).toContain(`job ${jobId}: done as @sybot`);
+    const list = await run(["jobs"], idDir());
+    expect(list.stdout).toMatch(new RegExp(`${jobId}\\s+done`));
+    expect((await run(["jobs", "nope"], idDir())).stderr).toContain("job not found: nope");
   });
   test("an unknown @who lists the known ones", async () => {
     const r = await run(["@nobody", "send", "x", "y"], idDir());
