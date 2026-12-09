@@ -395,6 +395,36 @@ describe("ask/poll --as-bot resolve with the bot token (CLI)", { timeout: 60_000
     SLACK_BOT_TOKEN: "xoxb-test", SLACK_COOKIE: "fake-user-cookie" };
 
   for (const cmd of ["ask", "poll"] as const) {
+    test(`${cmd} --as-bot joins after a membership error and seeds every pill`, async () => {
+      const m = await startMock({ inline: {
+        ...botFixtures(),
+        "reactions.add": { __sequence: [{ ok: false, error: "not_in_channel" }, { ok: true }] },
+        "conversations.join": { ok: true },
+      } });
+      try {
+        const base = [cmd, "#chan", "@bob may I proceed?", "yes", "no", "--as-bot", "--channel-id", CHAN];
+        const preview = await run(base, m.baseUrl, env);
+        expect(m.requests.some((r) => r.method === "conversations.join")).toBe(false);
+        const sent = await run([...base, `--code=${extractCode(preview.stderr)}`], m.baseUrl, env);
+        expect(sent.exitCode, sent.stderr).toBe(0);
+        expect(sent.stderr).not.toContain("could not add");
+        const writes = m.requests.filter((r) => ["chat.postMessage", "reactions.add", "conversations.join"].includes(r.method));
+        expect(writes.map((r) => r.method)).toEqual([
+          "chat.postMessage", "reactions.add", "conversations.join", "reactions.add", "reactions.add", "reactions.add",
+        ]);
+        const seeds = writes.filter((r) => r.method === "reactions.add").map((r) => JSON.parse(r.body).name);
+        expect(seeds).toEqual(cmd === "ask" ? ["one", "one", "two", "heavy_plus_sign"] : ["ballot_box_with_ballot", "ballot_box_with_ballot", "one", "two"]);
+        expect(writes[1]!.body).toBe(writes[3]!.body);
+        expect(JSON.parse(writes[2]!.body)).toEqual({ channel: CHAN });
+        for (const r of writes) {
+          expect(r.headers.authorization).toBe("Bearer xoxb-test");
+          expect(r.headers.cookie).toBeUndefined();
+        }
+      } finally { await m.stop(); }
+    });
+  }
+
+  for (const cmd of ["ask", "poll"] as const) {
     for (const target of ["channel", "dm-id", "dm-name"] as const) {
       test(`${cmd} --as-bot ${target}: dead user token, bot token resolves everything`, async () => {
         const m = await startMock({ inline: botFixtures() });
@@ -483,16 +513,20 @@ describe("ask(permalink) posts top-level, never a thread reply", () => {
   });
 
   test("the explicit #chan:<ts> form still threads — saying so is the opt-in", async () => {
+    const root = "1699999999.000100";
     const m = await startMock({ inline: { ...AUTH } });
     try {
-      const base = ["ask", `#chan:${QTS}`, "@alice スレッドで聞く", "はい", "--channel-id", CHAN];
+      const base = ["ask", `#chan:${root}`, "@alice スレッドで聞く", "はい", "--channel-id", CHAN];
       const dry = await run(base, m.baseUrl);
       expect(dry.stdout).toContain("THREAD REPLY");
       const before = m.requests.length;
       const r = await run([...base, `--code=${extractCode(dry.stderr)}`], m.baseUrl);
       expect(r.exitCode).toBe(0);
       const body = JSON.parse(m.requests.slice(before).find((q) => q.method === "chat.postMessage")!.body);
-      expect(body.thread_ts).toBe(QTS);
+      expect(body.thread_ts).toBe(root);
+      expect(r.stdout.trim()).toBe(
+        `slack ask --waitFor='https://app.slack.com/archives/${CHAN}/p${QTS.replace(".", "")}?thread_ts=${root}&cid=${CHAN}'`,
+      );
     } finally {
       await m.stop();
     }
@@ -956,6 +990,37 @@ describe("ask --waitFor (CLI)", { timeout: 90_000 }, () => {
       // No confirm gate and nothing new posted: --waitFor only reads and stamps.
       expect(m.requests.some((q) => q.method === "chat.postMessage")).toBe(false);
       expect(m.requests.some((q) => q.method === "chat.update")).toBe(true);
+    } finally {
+      await m.stop();
+    }
+  });
+
+  test("collects a late reaction on a threaded question using the full permalink", async () => {
+    const root = "1699999999.000100";
+    const bare = `https://acme.slack.com/archives/${CHAN}/p${QTS.replace(".", "")}`;
+    const link = `${bare}?thread_ts=${root}&cid=${CHAN}`;
+    const seed = { name: "one", users: [SELF], count: 1 };
+    const question = { type: "message", user: SELF, ts: QTS, thread_ts: root, text: QUESTION, reactions: [seed] };
+    const m = await startMock({ inline: {
+      ...AUTH,
+      ...waitForFixture(CHAN, []),
+      [`conversations.replies__channel=${CHAN}&limit=100&ts=${root}`]: {
+        ok: true, messages: [{ type: "message", user: ALICE, ts: root, text: "Release discussion" }, question],
+      },
+    } });
+    try {
+      const collect = (url: string) => run(["ask", "--waitFor", url, "--timeout", "0", "--json"], m.baseUrl);
+      const missed = await collect(link);
+      expect(missed.exitCode).toBe(2);
+      expect(JSON.parse(missed.stdout).status).toBe("timeout");
+      expect(m.requests.some((q) => q.method === "chat.update")).toBe(false);
+
+      question.reactions = [{ ...seed, users: [SELF, BOB], count: 2 }];
+      expect((await collect(bare)).stderr).toContain("message not found");
+      const recovered = await collect(link);
+      expect(recovered.exitCode).toBe(0);
+      expect(JSON.parse(recovered.stdout)).toMatchObject({ status: "answered", answer: "A" });
+      expect(m.requests.filter((q) => q.method === "chat.update")).toHaveLength(1);
     } finally {
       await m.stop();
     }
@@ -1978,6 +2043,23 @@ describe("unreadable asks, plain edits, and who the multi-select notice names (C
       } finally {
         await m.stop();
       }
+    }
+  });
+});
+
+describe("ask --choices on the CLI", { timeout: 90_000 }, () => {
+  test("--choices=\"A|B\" seeds the buttons instead of being dropped", async () => {
+    const m = await startMock({ inline: { ...AUTH } });
+    try {
+      const r = await run(["ask", "#chan", "@here which?", "--channel-id", CHAN, "--choices=Yes|No"], m.baseUrl);
+      const preview = r.stdout + r.stderr;
+      expect(preview).toContain("1️⃣ Yes");
+      expect(preview).toContain("2️⃣ No");
+      const bad = await run(["ask", "#chan", "--question=hi", "--channel-id", CHAN], m.baseUrl);
+      expect(bad.exitCode).toBe(3);
+      expect(bad.stderr).toContain("--question is not a flag");
+    } finally {
+      await m.stop();
     }
   });
 });

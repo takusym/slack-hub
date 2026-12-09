@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { asyncCommandArgs } from "./asyncArgs.ts";
 // Slack CLI entry — mirrors the Rust impl in src/main.rs.
 
 import { createHash } from "node:crypto";
@@ -6,11 +7,12 @@ import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import yargs, { type Options } from "yargs";
 import { hideBin } from "yargs/helpers";
 import { fixUrlBoundaries, guardUrlBoundaries } from "./urlGuard.ts";
-import { listProfiles, removeProfile, resolveBotToken, resolveCookie, resolveToken, useProfile, type Profile } from "./profiles.ts";
+import { listProfiles, removeProfile, resolveBotToken, resolveCookie, resolveToken, tokenSource, useProfile, type Profile } from "./profiles.ts";
 import { diagnoseBotMessaging, formatDiagnosis } from "./botdoctor.ts";
 import { cmdAuthLogin, cmdAuthLoginChrome, cmdAuthChrome, cmdAuthFirefox, cmdAuthToken, cmdAuthApp, cmdAuthSave, cmdAuthTokens } from "./auth.ts";
 import { cmdTail, parseSince as parseDuration } from "./tail.ts";
@@ -54,6 +56,9 @@ import {
   type AskLang,
   ASK_POLL,
   askNextPollDelay,
+  askFormatTimeout,
+  askPositionalFlags,
+  parseAskTimeout,
 } from "./ask.ts";
 import { applyPrefix, findScope, initScope, isRestricted, listAliases, lookupAlias, readSettings, RestrictedError, setAlias, threadMismatch, unsetAlias, whoSubscribes, type MessagePlace, type Scope } from "./scope.ts";
 import { keepLanePrefix, tickText } from "./tick.ts";
@@ -135,7 +140,9 @@ import {
   savedDelete,
   savedList,
   savedUpdate,
+  setAuthSourceLabel,
   enableReadCache,
+  fetchOrSay,
 } from "./slack.ts";
 import { isDone, messagePermalink, parseSavedItems, sortTodos, TODO_FILTERS, todoStatus, type TodoFilter, type TodoItem } from "./slackTodos.ts";
 import {
@@ -3672,7 +3679,7 @@ async function askWaitForAnswer(token: string, ctx: AskWaitCtx): Promise<never> 
   if (timeout === 0) {
     console.error(`No answer yet: ${shown}`);
   } else {
-    console.error(`Error: no answer within ${timeout}s (the message is left in place)`);
+    console.error(`Error: no answer within ${askFormatTimeout(timeout)} (the message is left in place)`);
     console.error(`  ${shown}`);
     console.error(`  To collect later:  ${askResumeCommand(shown, ctx.asBot, ctx.after)}`);
   }
@@ -3687,6 +3694,13 @@ async function askWaitForAnswer(token: string, ctx: AskWaitCtx): Promise<never> 
  *  the next `--waitFor` re-deliver a free-text reply already acted on. */
 function askResumeCommand(shown: string, asBot: boolean, after?: string): string {
   return `slack ask --waitFor='${shown}'${asBot ? " --as-bot" : ""}${after ? ` --after=${after}` : ""}`;
+}
+
+function askCollectionLink(permalink: string, channel: string, ts: string, threadTs?: string): string {
+  if (!threadTs || threadTs === ts) return permalink || `${channel}:${ts}`;
+  if (parseSlackPermalink(permalink)?.threadTs === threadTs) return permalink;
+  const base = permalink.split(/[?#]/, 1)[0] || `https://app.slack.com/archives/${channel}/p${ts.replace(".", "")}`;
+  return `${base}?thread_ts=${threadTs}&cid=${channel}`;
 }
 
 async function cmdAsk(token: string, args: AskArgs): Promise<void> {
@@ -3922,7 +3936,7 @@ async function cmdAsk(token: string, args: AskArgs): Promise<void> {
   } catch {
     // fail-soft, same as send: a permalink lookup failure must not mask success
   }
-  const shown = permalink || `${channelId}:${ts}`;
+  const shown = askCollectionLink(permalink, channelId, ts, threadTs);
   console.error(`✓ Asked: ${shown}`);
   attr.record({ team: self?.team, channel: channelId, target: args.target, ts, threadTs, permalink, text: message, asBot: args.asBot });
   // The replacement is up; now retire what it replaces. A failure here leaves
@@ -3943,7 +3957,7 @@ async function cmdAsk(token: string, args: AskArgs): Promise<void> {
   }
 
   const timeout = args.timeout ?? 3600;
-  console.error(`  Waiting for an answer (up to ${timeout}s)… Ctrl-C to stop`);
+  console.error(`  Waiting for an answer (up to ${askFormatTimeout(timeout)})… Ctrl-C to stop`);
 
   const ctx: AskWaitCtx = {
     channelId,
@@ -4392,7 +4406,7 @@ async function cmdAskPending(
       otherTeams.set(row.team, (otherTeams.get(row.team) ?? 0) + 1);
       continue;
     }
-    const link = row.permalink || `${row.channel}:${row.ts}`;
+    const link = askCollectionLink(row.permalink ?? "", row.channel, row.ts, row.thread_ts ?? undefined);
     const asBot = !!row.as_bot;
     checked.push(`${row.channel}:${row.ts}`);
     // Resume from where the last delivery to a caller ended (an exit 5
@@ -5923,7 +5937,7 @@ async function cmdDownload(token: string, cookie: string | undefined, ref: strin
 
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
   if (cookie) headers.Cookie = `d=${cookie}`;
-  const res = await fetch(url, { headers });
+  const res = await fetchOrSay("the download", url, { headers });
   if (!res.ok) throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
   const buf = Buffer.from(await res.arrayBuffer());
 
@@ -5935,18 +5949,74 @@ async function cmdDownload(token: string, cookie: string | undefined, ref: strin
   console.log(`✓ Downloaded ${name} (${fmtSize(buf.length)}) → ${outPath}`);
 }
 
+function versionBanner(): string {
+  const runtime = process.versions.bun ? "bun" : "node";
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  let version = pkgJson.version;
+  let source = "dev";
+  try {
+    // A bundle can carry the source manifest while the packer supplies the
+    // installed version and launcher metadata on disk.
+    const installed = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    if (typeof installed.version === "string" && installed.version) version = installed.version;
+    if (typeof installed.rustify?.launcher === "number" || installed.name === "slack-term") source = "release";
+  } catch { /* a standalone bundle still has its built-in version */ }
+  if (existsSync(join(root, ".git"))) {
+    const git = spawnSync("git", ["rev-parse", "--short=12", "HEAD"], {
+      cwd: root, encoding: "utf8", timeout: 1000, windowsHide: true,
+    });
+    const revision = git.stdout?.trim();
+    if (git.status === 0 && revision && /^[a-f0-9]+$/.test(revision)) source = `git ${revision}`;
+  }
+  return `${version} (${runtime}, ${source})`;
+}
+
 // --- dispatch ---
 
 async function main(): Promise<void> {
   // Before any output: Bun drops console writes that meet a full pipe (see stdout.ts).
   installSyncConsole();
   loadDotenvFiles();
-  const notice = renameNotice(pkgJson.name);
+  const notice = renameNotice(pkgJson.name, process.env, { modulePath: fileURLToPath(import.meta.url), entryPath: process.argv[1] ?? "" });
   if (notice) console.error(notice);
 
   type W = { workspace?: string };
-  const tok = (a: W) => resolveToken(a.workspace);
+  let tokenNoteShown = false;
+  const tok = (a: W) => {
+    const t = resolveToken(a.workspace);
+    const src = tokenSource();
+    if (src) {
+      // Name the source, never the value. An identity (`slack @who …`) put the
+      // token in the env on purpose, so that is labelled as the identity.
+      const id = process.env.SLACK_HUB_IDENTITY;
+      const file = src.kind === "env" ? dotenvSource.get("SLACK_TOKEN") : undefined;
+      const label = id && src.kind === "env" ? `identity @${id}` : file ? `${src.name} in ${file}` : src.name;
+      setAuthSourceLabel(label);
+      if (!id && src.kind === "env" && src.shadowed.length > 0 && !tokenNoteShown) {
+        tokenNoteShown = true;
+        const cookieNote = process.env.SLACK_COOKIE ? " (and SLACK_COOKIE)" : "";
+        console.error(`note: using ${label}${cookieNote}, which overrides profiles.json (${src.shadowed.join(", ")}); unset it or pass --workspace <name> to use a profile`);
+      }
+    }
+    return t;
+  };
   const ck = (a: W) => resolveCookie(a.workspace);
+
+  const channelWriteIdentity = async (argv: W & { "as-bot"?: boolean }): Promise<{ token: string; cookie?: string; asBot: boolean }> => {
+    if (argv["as-bot"]) {
+      const token = requireBotToken();
+      if (argv.workspace) {
+        const [selected, bot] = await Promise.all([authScopes(tok(argv), ck(argv)), authScopes(token)]);
+        if (selected.url !== bot.url) {
+          console.error("Error: --as-bot token belongs to a different workspace than -w; select that workspace's bot token.");
+          process.exit(2);
+        }
+      }
+      return { token, asBot: true };
+    }
+    const cookie = ck(argv);
+    return { token: tok(argv), ...(cookie ? { cookie } : {}), asBot: false };
+  };
 
   /** The `send` handler, shared with `reply` (which resolves its own target,
    *  prefix and thread check first). */
@@ -6135,7 +6205,21 @@ async function main(): Promise<void> {
   if (hubEnv("TIMING") === "1") process.on("exit", () => console.error(`slack-hub timing: ${(performance.now() / 1000).toFixed(2)}s exit`));
 
   // `slack @<who> <command> …`: act as a named identity (ts/identity.ts).
-  const { who, rest: cliArgs } = splitWho(hideBin(process.argv));
+  const { who, rest: whoRest } = splitWho(hideBin(process.argv));
+  // `ask --choices "A|B"`: an alias for the positional choices, taken out
+  // before yargs (see askPositionalFlags for why yargs cannot be left to it).
+  let cliArgs = whoRest;
+  let askChoicesFlag: string[] = [];
+  const askAt = whoRest.findIndex((a) => !a.startsWith("-"));
+  if (askAt >= 0 && whoRest[askAt] === "ask") {
+    const f = askPositionalFlags(whoRest.slice(askAt + 1));
+    if ("error" in f) {
+      console.error(`Error: ${f.error}`);
+      process.exit(ASK_EXIT_ERROR);
+    }
+    cliArgs = [...whoRest.slice(0, askAt + 1), ...f.rest];
+    askChoicesFlag = f.choices;
+  }
   let whoKind: "bot" | "user" | undefined;
   if (who) {
     const r = applyIdentity(who);
@@ -6146,35 +6230,21 @@ async function main(): Promise<void> {
     whoKind = r.kind;
   }
 
-  const rawArgv = process.argv.slice(2);
-  if (rawArgv.includes("--async") && !rawArgv.includes("--help") && !rawArgv.includes("-h")) {
+  const queuedArgs = asyncCommandArgs(whoRest);
+  if (queuedArgs.enabled) {
     const fs = await import("node:fs");
     const path = await import("node:path");
     const os = await import("node:os");
     const { spawn } = await import("node:child_process");
-    let callback: string | null = null;
-    const forwardArgs: string[] = [];
-    // From cliArgs, not the raw argv: the identity is kept apart (job.who) so
-    // the worker acts as the same `@who` however the args are rearranged.
-    for (let i = 0; i < cliArgs.length; i++) {
-      const a = cliArgs[i]!;
-      if (a === "--async") continue;
-      if (a === "--async-callback" && i + 1 < cliArgs.length) {
-        callback = cliArgs[++i]!;
-        continue;
-      }
-      if (a.startsWith("--async-callback=")) {
-        callback = a.slice("--async-callback=".length);
-        continue;
-      }
-      forwardArgs.push(a);
-    }
+    const { callback, args: forwardArgs } = queuedArgs;
     // `-` reads stdin, but the detached worker has none: read it here and
     // hand it over in the job.
     const stdin = forwardArgs.includes("-") && !process.stdin.isTTY ? fs.readFileSync(0, "utf8") : undefined;
     const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const jobsDir = path.join(os.homedir(), ".local", "state", "slack-post", "jobs");
-    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(jobsDir, 0o700);
+    fs.chmodSync(path.dirname(jobsDir), 0o700);
     const lastFailedFile = path.join(os.homedir(), ".local", "state", "slack-post", "last-failed.json");
     let lastFailed: Record<string, unknown> | undefined;
     if (fs.existsSync(lastFailedFile)) {
@@ -6225,6 +6295,10 @@ async function main(): Promise<void> {
 
   await yargs(cliArgs)
     .scriptName("slack")
+    // yargs' own lookup finds no package.json next to the bundled dist/cli.js
+    // and prints "unknown"; the imported one is bundled in.
+    .version(cliArgs.some((arg) => arg === "--version" || arg.startsWith("--version="))
+      ? versionBanner() : pkgJson.version)
     // A thrown handler error (e.g. a Slack API failure) is a runtime error, not a usage
     // mistake — print just the clean one-line message, never the command's --help block or a
     // minified source stack. Reserve the usage/help output for actual argument-parse errors
@@ -6252,7 +6326,7 @@ async function main(): Promise<void> {
       }
       // `sent` reads only the local log — no token, no network. `relay` writes
       // local files (init) or talks to the user's own relay (health): no Slack token.
-      if (!cmd || cmd === "auth" || cmd === "login" || cmd === "agent" || cmd === "sent" || cmd === "relay") return;
+      if (!cmd || ["auth", "login", "agent", "sent", "relay", "jobs", "_post-worker"].includes(cmd)) return;
       try {
         const active = resolveToken((argv as W).workspace);
         const bot = resolveBotToken();
@@ -6377,10 +6451,10 @@ async function main(): Promise<void> {
           (yy) => yy
             .positional("channel", { type: "string", demandOption: true, describe: "#name, channel id, or permalink" })
             .positional("users", { type: "string", array: true, demandOption: true, describe: "@handle or U… ids" })
-            .option("code", { type: "string", describe: "Safety hash to confirm" }),
+            .option("code", { type: "string", describe: "Safety hash to confirm" })
+            .option("as-bot", { type: "boolean", default: false, describe: "Invite via the bot token, without a user-session cookie" }),
           async (argv) => {
-            const token = tok(argv as W);
-            const cookie = ck(argv as W);
+            const { token, cookie, asBot } = await channelWriteIdentity(argv as W & { "as-bot"?: boolean });
             let channel: string;
             const ids: string[] = [];
             try {
@@ -6395,7 +6469,7 @@ async function main(): Promise<void> {
             const code = safetyCode("channel-invite", channel, ids.join(","), self?.userId ?? "");
             if (argv.code !== code) requireCode(argv.code, code, [
               `--- Inviting to a channel --------------------`,
-              fromLine(self, { pad: 9 }),
+              fromLine(self, { pad: 9, asBot }),
               `  channel: ${label}`,
               `  users:   ${ids.join(", ")}`,
               `--------------------------------────────────`,
@@ -6420,10 +6494,10 @@ async function main(): Promise<void> {
             .positional("name", { type: "string", demandOption: true, describe: "Channel name (Slack lowercases it; no spaces)" })
             .option("private", { type: "boolean", default: false, describe: "Create a private channel" })
             .option("invite", { type: "string", array: true, default: [], describe: "Users to invite after creating (@handle or Uxxxx, repeatable)" })
-            .option("code", { type: "string", describe: "Safety hash to confirm create" }),
+            .option("code", { type: "string", describe: "Safety hash to confirm create" })
+            .option("as-bot", { type: "boolean", default: false, describe: "Create and invite via the bot token, without a user-session cookie" }),
           async (argv) => {
-            const token = tok(argv as W);
-            const cookie = ck(argv as W);
+            const { token, cookie, asBot } = await channelWriteIdentity(argv as W & { "as-bot"?: boolean });
             // Slack lowercases and strips the leading #; normalize for preview + code.
             const name = argv.name!.replace(/^#/, "").toLowerCase();
             const isPrivate = argv.private === true;
@@ -6434,7 +6508,7 @@ async function main(): Promise<void> {
             const code = safetyCode(name, String(isPrivate), invites.join(","), self?.userId ?? "");
             if (argv.code !== code) requireCode(argv.code, code, [
               `--- Creating channel -------------------------`,
-              fromLine(self, { pad: 9 }),
+              fromLine(self, { pad: 9, asBot }),
               `  name:    ${isPrivate ? "🔒 " : "#"}${name}`,
               `  private: ${isPrivate}`,
               ...(invites.length ? [`  invite:  ${invites.join(", ")}`] : []),
@@ -6844,7 +6918,8 @@ async function main(): Promise<void> {
         const job = JSON.parse(fs.readFileSync(jobFile, "utf8"));
         job.status = "running";
         job.startedAt = new Date().toISOString();
-        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2));
+        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2), { mode: 0o600 });
+        fs.chmodSync(jobFile, 0o600);
         // The same identity the job was queued as, and the stdin it was given.
         const res = spawnSync(process.execPath, [process.argv[1]!, ...(job.who ? [`@${job.who}`] : []), ...job.forwardArgs], {
           encoding: "utf8",
@@ -6870,9 +6945,11 @@ async function main(): Promise<void> {
             target: job.target,
             error: job.error,
             finishedAt: job.finishedAt,
-          }, null, 2));
+          }, null, 2), { mode: 0o600 });
+          fs.chmodSync(lastFailedFile, 0o600);
         }
-        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2));
+        fs.writeFileSync(jobFile, JSON.stringify(job, null, 2), { mode: 0o600 });
+        fs.chmodSync(jobFile, 0o600);
         if (job.callback) {
           spawnSync("bash", ["-lc", job.callback], {
             env: {
@@ -7275,7 +7352,7 @@ async function main(): Promise<void> {
       (y) => y
         .positional("target", { type: "string", describe: "#chan, @user, #chan:thread_ts, or permalink (omit with --waitFor)" })
         .positional("question", { type: "string", describe: "The question. Must @tag whoever may answer (@alice), or the whole channel (@here / @channel / @everyone) — only their answer counts. In a 1:1 DM the other party counts automatically." })
-        .positional("choices", { type: "string", array: true, describe: "Up to 10 choices, seeded as 1️⃣..🔟 reactions. Beyond 10 they are listed but answerable only by text. With none, the question asks for a free-text reply." })
+        .positional("choices", { type: "string", array: true, describe: "Up to 10 choices, seeded as 1️⃣..🔟 reactions. Beyond 10 they are listed but answerable only by text. With none, the question asks for a free-text reply. Also accepted as --choices \"A|B|C\" (split on |)." })
         .option("code", { type: "string", describe: "Safety hash to confirm the ask" })
         .option("allow-url-adjacent", { type: "boolean", default: false, describe: "Warn instead of refusing ambiguous bare URL boundaries" })
         .option("body", { type: "string", describe: "Extra context shown under the question" })
@@ -7288,7 +7365,7 @@ async function main(): Promise<void> {
         .option("edit", { type: "string", describe: "Change an open question you posted: --edit=<permalink> [\"new question\" [choices…]] [--body …]. Rebuilt with the ask layout so collect still reads it. Options can change only while nobody has answered (then: --void=<link> --reask). Same --code gate." })
         .option("ls", { type: "boolean", default: false, describe: "List the questions you posted (local sent-log) with their LIVE state: --state open|answered|void|all (default open), --stale 24h, --channel, --json. With --stale it prints the --void command that would retire them." })
         .option("pending", { type: "boolean", default: false, describe: "List questions THIS machine asked (local sent-log) that somebody answered but nobody collected, grouped by the asking session, with whether that agent is still alive and the --waitFor line that collects each. Read-only unless --push: --since 7d, --channel, --json. Never waits out a rate limit: a throttled pass says how many it skipped." })
-        .option("push", { type: "boolean", default: false, describe: "With --pending: send each answer to the agent that asked (ay send to the pid in the sent-log, or up to 3 of its parents), then collect a decision (✅, off this list); a free-text reply is marked delivered, the question stays open. A gone asker's answer goes to the newest live agent in the same directory (a restarted lane), else it stays listed. Each answer is pushed once." })
+        .option("push", { type: "boolean", default: false, describe: "With --pending: send each answer to the agent that asked (ay send to the pid in the sent-log, or up to 3 of its parents), then collect a decision (✅, off this list); a free-text reply is marked delivered, the question stays open. A gone asker's answer goes to the unique live agent in the same directory (a restarted lane), else it stays listed. Each answer is pushed once." })
         .option("undelivered", { type: "boolean", default: false, describe: "With --pending: the sweep — only answers that have reached nobody yet. With --push, also why (asker gone and no live agent in its directory, or ay refused)." })
         .option("watch", { type: "boolean", default: false, describe: "With --pending --push: keep running — a pass every --interval, and one for a question as soon as the relay rings for it (SLACK_RELAY_URL / SLACK_RELAY_TOKEN). Prints only what it pushed." })
         .option("interval", { type: "number", default: 10, describe: "With --watch: minutes between full passes" })
@@ -7302,11 +7379,12 @@ async function main(): Promise<void> {
         .option("explain", { type: "boolean", describe: "Also offer an ℹ️ 'explain' pill (seeded after ➕): pressing it asks YOU to explain the question in its thread and is never an answer — the question stays open. --wait/--waitFor report it on stderr (and as `explain` in --json), and post one thread note per question. Default: $SLACK_HUB_ASK_EXPLAIN=1 turns it on; --no-explain turns it off." })
         .option("explain-exit", { type: "boolean", default: false, describe: "With --wait / --waitFor: exit 7 (stdout empty; --json status \"explain\") when someone presses ℹ️ — once per question, on the run that posts the thread note. The question stays open: explain, then collect again." })
         .option("json", { type: "boolean", default: false, describe: "With --pending: one JSON object per answered question (sender, answer, collect command). With --wait / --waitFor: print ONE JSON object on stdout — {status, answer, how, who, notes:[{ts,user,text,permalink}], cursor, permalink} — instead of the bare answer. `notes` are the audience's replies that are not the answer (thread replies; plain replies too in a 1:1 DM). Exit codes unchanged." })
-        .option("timeout", { type: "number", default: 3600, describe: "Overall limit for --wait / --waitFor, in seconds (0 with --waitFor = check once)" })
+        .option("timeout", { type: "string", default: "3600", describe: "Overall limit for --wait / --waitFor: seconds or a duration (90s, 30m, 2h, 1d), or `forever`. 0 with --waitFor = check once. Running out exits 2 (stdout empty) — never mistaken for an answer" })
         .option("channel-id", { type: "string", describe: "Raw channel ID" })
         .option("user-id", { type: "string", describe: "Raw user ID (opens DM)" })
         .option("as-bot", { type: "boolean", default: false, describe: "Ask via the bot token (xoxb / SLACK_BOT_TOKEN) so a DM notifies the recipient. @tags and an @user target then resolve with the bot token too (needs users:read)." }),
       async (argv) => {
+        if (askChoicesFlag.length) argv.choices = [...((argv.choices as string[] | undefined) ?? []), ...askChoicesFlag];
         // Verbs. A target is always #chan / @user / a permalink / a raw ID, so a
         // bare word here cannot be one — `slack ask void …` is unambiguous.
         //   slack ask void <link…> [--reason …] [--superseded-by <link>]   無効化
@@ -7514,11 +7592,11 @@ async function main(): Promise<void> {
           argv.question = undefined;
         }
         const waitFor = argv.waitFor ? String(argv.waitFor) : "";
-        const timeout = Number(argv.timeout);
+        const timeout = parseAskTimeout(argv.timeout);
         // 0 is a real value only for --waitFor ("look once"). For --wait it would
         // mean "give up before asking", which is never what anyone meant.
-        if (!Number.isFinite(timeout) || timeout < 0 || (timeout === 0 && !waitFor)) {
-          console.error("Error: --timeout must be a positive number of seconds");
+        if (timeout === undefined || (timeout === 0 && !waitFor)) {
+          console.error(`Error: --timeout must be a positive number of seconds, a duration (90s, 30m, 2h, 1d) or \`forever\` (got ${stripTerminalControls(String(argv.timeout))})`);
           process.exit(ASK_EXIT_ERROR);
         }
         if (waitFor) {
@@ -8883,6 +8961,58 @@ async function main(): Promise<void> {
           },
         )
         .demandCommand(1, "Specify a relay subcommand (init, health)"),
+    )
+    .command(
+      "watch <target>",
+      "Watch new messages in one Slack thread or existing DM",
+      (y) => y
+        .positional("target", { type: "string", demandOption: true, describe: "Thread permalink, #channel:<ts>, or existing DM (e.g. @alice or D…)" })
+        .option("filter", { type: "string", default: "", describe: "Regex matched against message text" })
+        .option("format", { choices: ["jsonl", "text"] as const, default: "jsonl", describe: "Output format" })
+        .option("since", { type: "string", describe: "Replay from this long ago (e.g. 30m)" })
+        .option("once", { type: "boolean", default: false, describe: "Scan once and exit (2 if there are no matches)" }),
+      async (argv) => {
+        const grep = new RegExp(argv.filter);
+        const sinceSec = argv.since === undefined ? undefined : parseDuration(argv.since);
+        const token = tok(argv as W);
+        const cookie = ck(argv as W);
+        const { ref, threadTs } = parseTargetThread(argv.target);
+        const channel = await resolveChannel(token, ref, cookie, { existingDmOnly: true });
+        if (!threadTs && !channel.startsWith("D") && !channel.startsWith("G")) {
+          throw new Error("watch requires a thread permalink or an existing DM");
+        }
+        const client = webClient(token, cookie);
+        if (!threadTs && !(await client.listChannels([channel])).some((c) => c.isIm || c.isMpim)) {
+          throw new Error("watch requires a thread permalink or an existing DM");
+        }
+        const me = await authScopes(token, cookie);
+        const key = createHash("sha256")
+          .update(JSON.stringify([me.url, me.userId, channel, threadTs, grep.source]))
+          .digest("hex").slice(0, 16);
+        const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+        const url = process.env.SLACK_RELAY_URL;
+        const relayToken = process.env.SLACK_RELAY_TOKEN;
+        const relay = url && relayToken ? {
+          url, subscribe: relaySubscriber(url, relayToken, undefined, {
+            transport: relayTransport(process.env.SLACK_RELAY_TRANSPORT),
+          }), reconcileMs: 300_000,
+        } : undefined;
+        const ac = new AbortController();
+        process.on("SIGINT", () => ac.abort());
+        process.on("SIGTERM", () => ac.abort());
+        setRateLimitWait(0);
+        process.exit(await runStream(client, {
+          grep, channels: [channel],
+          ...(threadTs ? { threadTs } : {}),
+          ...(sinceSec !== undefined ? { sinceSec } : {}),
+          ...(relay ? { relay } : {}),
+          selfUsers: new Set([me.userId].filter(Boolean)),
+          selfBots: new Set([me.botId].filter(Boolean)),
+          json: argv.format === "jsonl", once: argv.once, intervalMs: 45_000,
+          threadWindowSec: 3 * 86400, statePath: join(namedDir(stateHome), "watch", `${key}.json`),
+          teamUrl: me.url, identity: me.userId, signal: ac.signal,
+        }));
+      },
     )
     .command(
       "stream",

@@ -1,9 +1,13 @@
 # slack — Slack CLI
 
 A lightweight Slack CLI for quick workspace interaction from the terminal.
-Two implementations — **TypeScript** (bun-first, published to npm) and **Rust**
-(native binary, `cargo install`) — share one command surface and are verified
-byte-for-byte by [`tests/parity.sh`](tests/parity.sh).
+Two implementations of one command surface: the npm package installs a native
+**Rust** binary for your platform, and ships the **TypeScript** (run by bun)
+beside it. On Linux and macOS, every command has a native path. Invocations whose
+inputs, configuration or platform are not proven equivalent are handed to
+the TypeScript; Windows still hands entire command families back.
+The parity suites ([`tests/parity.test.ts`](tests/parity.test.ts) and
+[`tests/parity/`](tests/parity)) compare the two, byte for byte, on every change.
 
 ## Features
 
@@ -48,9 +52,22 @@ may be a better fit.
 
 ## Installation
 
-### TypeScript (npm, recommended)
+### npm (recommended)
 
-One package, no native binaries, any platform with Node 18+.
+One package. Installing it gives you the native `slack` binary for your platform
+(Linux, macOS and Windows, x64 and arm64) and the TypeScript fallback, which needs [bun](https://bun.sh).
+Ordinary configurations such as a cwd bunfig.toml or proxy variables can
+select the fallback; on Windows this also includes file-writing and
+long-running command families. `SLACK_HUB_NO_NATIVE=1`
+runs every command on the TypeScript.
+
+`slack --version` prints the package version, the runtime that answered the
+flag, and the build source, for example `2.1.0 (rust, release)`. If the
+package includes the Bun fallback, a second line lists it as
+`-> 2.1.0 (bun, release)`. That line describes an available route.
+A Git checkout includes its short commit ID when Git is available. A
+standalone development binary reports `dev`. For a specific subcommand, set
+`RUSTIFY_HANDBACK_TRACE=1` to see any hand-back to Bun on stderr.
 
 ```sh
 npm install -g slack-hub
@@ -68,7 +85,103 @@ npm install -g slack-hub
 cargo install --path rs
 ```
 
-Both expose the same `slack` command.
+A binary built this way has no TypeScript beside it, so an input it would hand
+back fails with a message saying so: use the npm package for everyday use.
+
+## JavaScript and TypeScript
+
+The relay server and client can also be imported without starting the CLI:
+
+```ts
+import SlackHubWorker from "slack-hub/worker";
+import SlackHubClient from "slack-hub/client";
+```
+
+Both entries ship JavaScript and TypeScript declarations. They use standard
+Fetch, Streams and Web Crypto APIs; the server needs a runtime with those APIs
+(for example Node 20+, Bun or Cloudflare Workers). Importing them does not read
+CLI settings, environment variables or credential files.
+
+### Serve with Hono or another Fetch server
+
+```ts
+import { Hono } from "hono";
+import SlackHubWorker from "slack-hub/worker";
+
+const relay = new SlackHubWorker({
+  signingSecret: process.env.SLACK_SIGNING_SECRET!,
+  token: process.env.SLACK_RELAY_TOKEN!,
+  // teamId: "T00000001", // optional workspace filter
+});
+
+const app = new Hono();
+app.mount("/relay", relay.fetch);
+export default app; // serve through the Hono adapter for your runtime
+
+// On Bun, serving the handler directly also works:
+// Bun.serve({ fetch: relay.fetch });
+```
+
+Point Slack's Events API at `/relay/slack/events` in the Hono example. The
+handler verifies Slack signatures and serves authenticated `/health`, `/stream`
+and `/ws` routes relative to its mount point. The default backend uses SSE;
+the client tries WebSocket first and falls back to SSE automatically.
+
+The default backend keeps only bell metadata in this instance's memory, for
+one hour, up to 10,000 events and 16 connected clients. `retentionSec`,
+`maxEvents` and `maxClients` configure those bounds. It deduplicates retries,
+reports replay gaps, and drops slow consumers. Restarting the process resets
+its epoch and history. Call `relay.close()` when shutting it down.
+
+For persistent or multiple-instance servers, pass `backend`, an implementation
+of the exported `RelayBackend` interface: `ring(bell)` and `fetch(request)`.
+It receives verified bells and authenticated stream/health requests. Storage,
+expiry, cross-instance fan-out and WebSocket upgrades belong to that backend.
+
+### Connect from JavaScript
+
+```ts
+import SlackHubClient from "slack-hub/client";
+
+const client = new SlackHubClient({
+  url: "https://relay.example/relay",
+  token: process.env.SLACK_RELAY_TOKEN!,
+});
+
+console.log(await client.health());
+const stop = new AbortController();
+await client.subscribe(undefined, stop.signal, {
+  hello: ({ seq, epoch, gap }) => console.log({ seq, epoch, gap }),
+  bell: (seq, bell) => console.log(seq, bell),
+});
+```
+
+Use `{ seq, epoch }` instead of `undefined` to resume after the last handled
+bell. A subscription resolves when disconnected or aborted; the caller controls
+reconnection. A `gap` means some history is unavailable, so reconcile from Slack.
+Bells contain IDs and timestamps, not message text; consumers read the message
+through Slack with their own credentials. Supply `fetch` or `WebSocket` for a
+custom transport, or `transport: "sse"` to choose SSE explicitly. For cross-origin
+browser clients, configure CORS on the hosting server.
+
+The TypeScript CLI uses this same client implementation for streaming and watch
+subscriptions. The native Rust CLI speaks the same relay protocol directly.
+
+### Cloudflare Durable Objects adapter
+
+For the existing persistent SQLite relay, hibernating WebSockets and optional
+Router, use the Cloudflare adapter:
+
+```ts
+export { default, Relay, Router } from "slack-hub/worker/cloudflare";
+```
+
+Use the bindings and migrations in [`worker/wrangler.jsonc`](worker/wrangler.jsonc)
+(or `worker/wrangler.router.jsonc` for the Router). The adapter uses the same
+portable request handler with the Durable Object as its backend. Cloudflare
+deployments previously importing the default handler or `Relay`/`Router` from
+`slack-hub/worker` should switch that import to `slack-hub/worker/cloudflare`;
+`slack-hub/worker` now exports the portable `SlackHubWorker` class.
 
 ## Usage
 
@@ -179,6 +292,10 @@ RESUME=$(slack ask "@bob" "本番に出してよい?" "出してよい" "待っ�
 # it with --after=<reply ts>),
 # which is what a periodic monitor should use instead of parking on --wait.
 eval "$RESUME --timeout 0" && echo answered
+# In a multi-workspace session, select the same workspace explicitly with -w.
+# For a question posted in a thread, quote the whole URL so thread_ts and cid survive.
+# A timeout leaves the question open. Run this again after the answer is given.
+slack -w acme ask --as-bot --waitFor='https://acme.slack.com/archives/C00000001/p1700000000000100?thread_ts=1699999999.000100&cid=C00000001' --timeout 0
 # A pressed pill is invisible to `slack tail` (it only sees `type: "message"`
 # events and drops `message_changed`), so this is the only way to hear about an
 # answer to a question you did not block on.
@@ -192,9 +309,11 @@ slack ask --pending                    # last 7 days; --since 2h, --channel, --j
 # Push instead of waiting to be asked: each answer goes to the agent that asked
 # (`ay send` to its pid from the sent-log, or a parent ay knows), then a decision
 # is collected (✅, off the list); a free-text reply is pushed once and the
-# question stays open. A gone asker's answer goes to the newest live agent in the
-# same directory (a restarted lane); with none, it stays listed.
+# question stays open. A gone asker's answer goes to the unique live process in the
+# same directory; with no unambiguous successor, it stays listed.
 slack ask --pending --push
+# Long answers arrive through an owner-only local file, so ay receives a short
+# pointer without truncating the full answer or question.
 # The sweep: answers that have reached nobody yet.
 slack ask --pending --undelivered
 # As a service: a pass every --interval (min), and one per question as soon as
@@ -503,6 +622,31 @@ slack tail "@alice" --exit-on-message --timeout 30m --interval 15000
 **Note:** Cross-channel mention streaming (`--me` without a target) is not yet
 supported — a target channel is required.
 
+### watch — follow one thread or DM
+
+`slack-hub @alice watch` uses the configured `@alice` identity. Pass a Slack
+thread permalink, `#channel:<timestamp>`, or an existing DM such as `@bob`
+or `D00000001`. A thread watch follows replies even when the root is old.
+The first run starts at the current time, a restart resumes its cursor,
+and `--since=30m` replays a recent period. Messages from the selected identity
+are excluded to avoid echoing an agent's own replies.
+
+```sh
+thread='https://acme.slack.com/archives/C00000001/p1700000000000000'
+slack-hub @alice watch "$thread" --filter='ready|blocked' --format=jsonl |
+  ay send target-agent --stdin --lines --remark="From Slack thread $thread"
+```
+
+`--lines` sends batches as they arrive. With only `--stdin`, `ay` waits for
+EOF. JSON Lines is the default, and status messages go to stderr. Each match
+includes its message permalink, text, sender, channel, and timestamps.
+
+With `SLACK_RELAY_URL` and `SLACK_RELAY_TOKEN` configured, watch connects
+to the relay server, using WebSocket by default and SSE as a fallback.
+Set `SLACK_RELAY_TRANSPORT=websocket` or `sse` to select one. The configured
+Slack identity reads the messages, and polling fills gaps where the relay
+has no visibility. Use `--once` for a single polling scan.
+
 ### stream — every matching message, across all channels
 
 `slack stream --grep <regex>` watches **every** conversation the identity is in —
@@ -584,7 +728,7 @@ slack stream --grep '<@U00000001>' --replies-to self --json   # + every reply in
 
 #### Setting up the relay
 
-No clone needed — the relay ships in the npm package as `slack-hub/worker`:
+No clone needed — the relay ships in the npm package as `slack-hub/worker/cloudflare`:
 
 ```sh
 slack relay init my-relay      # writes package.json, wrangler.jsonc, src/index.ts, .gitignore, README.md
@@ -604,7 +748,7 @@ Object binding and a `new_sqlite_classes: ["Relay"]` migration in wrangler confi
 
 ```ts
 // src/index.ts
-export { default, Relay } from "slack-hub/worker";
+export { default, Relay } from "slack-hub/worker/cloudflare";
 ```
 
 Endpoints, privacy and protocol: [worker/README.md](worker/README.md), which also
@@ -682,27 +826,39 @@ Within one command, `auth.test`, `conversations.info` and `users.info` answers a
 bun install
 bun run dev -- news --limit 3      # run straight from source
 bun run typecheck
-bun run build                      # produces dist/cli.js
+bun run build                      # produces the CLI and compiled SDK exports
+bun run typecheck:worker           # installs local workerd test dependencies
+bun run test:sdk:package           # packed Node/Bun imports, declarations, CF adapter
 
 # Rust
 cargo run --manifest-path rs/Cargo.toml --release --bin slack -- news --limit 3
 
-# Parity test (requires a token — compares Rust and TS stdout)
-bun run test:parity
+# Parity: the Rust binary against the TypeScript, both against a mock Slack
+# (no token needed). Compares stdout, stderr, exit codes, every request and
+# every file left behind.
+cargo build --release --manifest-path rs/Cargo.toml
+bun test tests/parity.test.ts tests/parity/ --timeout 90000
 ```
 
 ## Dependencies
 
-**TypeScript impl** — zero runtime deps; uses built-in `fetch`, `node:crypto`,
-`node:util` argument parsing.
+**TypeScript impl** — [yargs](https://www.npmjs.com/package/yargs) for
+argument parsing; built-in `fetch` and `node:crypto` for HTTP and hashing.
 
-**Rust impl**
+**Rust impl** — arguments are parsed as yargs parses them, from a table
+generated from the TypeScript (`scripts/cli-table.ts`), and tables of bun's
+own answers (case mapping, zone names) are recorded from bun (`rs/*.gen.mjs`).
 
-- [clap](https://crates.io/crates/clap) — CLI argument parsing
-- [reqwest](https://crates.io/crates/reqwest) — HTTP client for Slack Web API
-- [tokio](https://crates.io/crates/tokio) — async runtime
-- [chrono](https://crates.io/crates/chrono) — date/time formatting
+- [reqwest](https://crates.io/crates/reqwest), [rustls](https://crates.io/crates/rustls) — HTTP, TLS and WebSocket for the Slack Web API and the relay
+- [serde_json](https://crates.io/crates/serde_json) — JSON, in JavaScript's key order
+- [yaml-rust2](https://crates.io/crates/yaml-rust2) — `settings.yml`, read as `Bun.YAML` reads it
+- [rusqlite](https://crates.io/crates/rusqlite) — the sent log (bundled SQLite)
+- [regress](https://crates.io/crates/regress) — ECMAScript regular expressions (locale patterns, gitleaks rules, `--grep`)
+- [jiff](https://crates.io/crates/jiff) — time zones
+- [icu_normalizer](https://crates.io/crates/icu_normalizer) — NFKC/NFC
 - [ring](https://crates.io/crates/ring) — SHA-256 for confirm hashes
+- [aes](https://crates.io/crates/aes), [cbc](https://crates.io/crates/cbc) — browser cookie decryption for `auth`
+- [unicode-width](https://crates.io/crates/unicode-width) — prompts on a terminal
 
 ## Release notes
 

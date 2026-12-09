@@ -24,6 +24,7 @@ export default defineConfig({
     // second, coverage-measuring pass to the code it can actually measure.
     exclude: [
       "tests/parity.test.ts", // also needs the release Rust binary, which CI does not build
+      "tests/parity/**", // the same, one file per command group
       "tests/send.test.ts",
       "tests/ask.test.ts",
       "tests/channel.test.ts",
@@ -120,7 +121,7 @@ export default defineConfig({
         "ts/profiles.ts",
         "ts/quietHours.ts",
         "ts/reactionSeed.ts",
-        "ts/relay.ts",
+        "sdk/client.ts",
         "ts/relayInit.ts",
         "ts/rtm.ts",
         "ts/slack.ts",
