@@ -2174,6 +2174,7 @@ describe("watch --mention (mentionPattern + runStream)", () => {
   test("--dms: every DM message from someone else fires, mention or not; channels still need the mention", async () => {
     const s = new FakeSlack();
     const dm = "D00000001";
+    s.channels.push({ id: dm, name: dm, isIm: true, user: "U00000001" });
     s.post(dm, { ts: ts(-50), user: "U00000001", text: "plain DM, no mention" });
     s.post(dm, { ts: ts(-45), user: A, bot_id: SELF_BOT, text: "my own reply" });
     s.post(dm, { ts: ts(-40), user: "U00000001", text: "DM thread parent", thread_ts: ts(-40) });
@@ -2192,6 +2193,7 @@ describe("watch --mention (mentionPattern + runStream)", () => {
 
   test("without --dms a DM still needs the mention", async () => {
     const s = new FakeSlack();
+    s.channels.push({ id: "D00000001", name: "D00000001", isIm: true, user: "U00000001" });
     s.post("D00000001", { ts: ts(-50), user: "U00000001", text: "plain DM, no mention" });
     s.post("D00000001", { ts: ts(-40), user: "U00000001", text: `<@${A}> DM mention` });
     expect(await runStream(s, opts({ grep: mentionPattern(A), sinceSec: 120 }))).toBe(0);

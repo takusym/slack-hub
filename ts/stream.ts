@@ -163,7 +163,7 @@ export type StreamOpts = {
    *  started (Slack's `parent_user_id`) or has replied in, whether or not they
    *  match --grep. */
   repliesTo?: Set<string>;
-  /** Also emit every message in a 1:1 DM (channel id `D…`), top-level or in a
+  /** Also emit every message in a 1:1 DM (an im conversation), top-level or in a
    *  thread, whether or not it matches --grep (`watch --mention --dms`). The
    *  identity's own posts are still dropped. */
   allInDms?: boolean;
@@ -390,7 +390,7 @@ async function consider(
   ctx.opts.grep.lastIndex = 0; // a /g or /y regex keeps state between test() calls
   const match = ctx.opts.grep.test(matchText(m))
     ? "grep"
-    : ctx.opts.allInDms && ch.id.startsWith("D")
+    : ctx.opts.allInDms && ch.isIm
       ? "dm"
     : isReply && ids && await inThreadOf(ctx, ch, ids, m, parent)
       ? "replies-to"
