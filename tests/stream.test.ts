@@ -2123,10 +2123,11 @@ describe("watch --mention (mentionPattern + runStream)", () => {
     s.post(ch, { ts: ts(-20), bot_id: "B00000098", username: "otherbot", text: `<@${A}> from a bot` });
     const o = opts({ grep: mentionPattern(A), sinceSec: 120 });
     expect(await runStream(s, o)).toBe(0);
+    // Top-level posts first, then thread replies (a channel's threads are read after its history).
     expect(emitted().map((r) => [r.type, r.ts, r.thread_ts])).toEqual([
       ["message", ts(-50), null],
-      ["reply", ts(-40), ts(-45)],
       ["message", ts(-20), null],
+      ["reply", ts(-40), ts(-45)],
     ]);
     const first = out.length;
     // Restart from the saved cursor: nothing again, a new mention once.
