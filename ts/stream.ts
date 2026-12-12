@@ -178,6 +178,10 @@ export type StreamOpts = {
   reactions?: boolean;
   /** Also called with every emitted match and its attachment count (`slack stream --inbox`). */
   onMatch?: (rec: StreamMatch, files: number) => void;
+  /** Called for each match BEFORE it counts as handled (seen, cursor, relay
+   *  ack). Must make the match durable, or throw: a throw leaves the message
+   *  unhandled, so it is read again. */
+  persist?: (rec: StreamMatch) => void;
   once: boolean;
   /** Seconds back to (re)start every channel from, overriding the saved cursor. */
   sinceSec?: number;
@@ -395,8 +399,6 @@ async function consider(
   // Always check for matches emitted ahead of the current cursor.
   const key = `${ch.id}:${ts}`;
   if (ctx.state.seen?.[key] !== undefined) return false;
-  const trackedBroadcast = ctx.opts.threadsFile !== undefined && str(m.subtype) === "thread_broadcast";
-  if (trackedBroadcast || (ctx.opts.relay && !ctx.opts.once)) (ctx.state.seen ??= {})[key] = num(ts);
   const threadTs = str(m.thread_ts) || null;
   const senderId = uid || bid;
   const senderName = uid
@@ -414,6 +416,11 @@ async function consider(
     permalink: permalink(ctx.opts.teamUrl, ch.id, ts, threadTs ?? undefined),
     match,
   };
+  // Durable first: if this throws, nothing below records the message as
+  // handled, so the poll or the bell retry comes back to it.
+  ctx.opts.persist?.(rec);
+  const trackedBroadcast = ctx.opts.threadsFile !== undefined && str(m.subtype) === "thread_broadcast";
+  if (trackedBroadcast || (ctx.opts.relay && !ctx.opts.once)) (ctx.state.seen ??= {})[key] = num(ts);
   ctx.opts.json ? _internals.out(JSON.stringify(rec)) : _internals.out(humanLine(rec));
   ctx.opts.onMatch?.(rec, Array.isArray(m.files) ? m.files.length : 0);
   ctx.matches++;

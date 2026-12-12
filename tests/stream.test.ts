@@ -12,7 +12,7 @@ import {
 import { RelayAuthError, VERSION, type Doorbell, type RelayHandlers, type Subscribe } from "../ts/relay.ts";
 import { RateLimitError, type Json } from "../ts/slack.ts";
 import { startMock, type MockHandle } from "./mock.ts";
-import { mentionPattern } from "../ts/watchMention.ts";
+import { appendOutbox, mentionEventId, mentionPattern } from "../ts/watchMention.ts";
 
 type Msg = Record<string, Json>;
 
@@ -908,6 +908,39 @@ describe("runStream — relay", () => {
   const relayOpts = (r: FakeRelay, ac: AbortController, extra: Partial<StreamOpts> = {}): StreamOpts =>
     opts({ once: false, signal: ac.signal, relay: { url: "https://relay.example", subscribe: r.subscribe, reconcileMs: 300_000 }, ...extra });
   const historyCalls = (s: FakeSlack): number => s.calls.filter((c) => c.startsWith("history")).length;
+
+  test("persist (--outbox) failing on a bell: not acked, not seen, retried until it is durable", async () => {
+    const s = new FakeSlack();
+    const r = new FakeRelay();
+    const ac = new AbortController();
+    let fails = 2;
+    const persisted: string[] = [];
+    let seqWhileFailing: number | undefined = -1;
+    stepper({
+      1: () => {
+        const t = (now / 1000 - 0.5).toFixed(6);
+        s.post("C00000001", { ts: t, user: "U00000001", text: "hi @mybot" });
+        r.ring(1, { channel: "C00000001", ts: t });
+      },
+      3: () => {
+        const st = JSON.parse(readFileSync(join(dir, "state.json"), "utf8")) as StreamState;
+        seqWhileFailing = st.relay?.seq;
+      },
+      12: () => ac.abort(),
+    }, ac);
+    await runStream(s, relayOpts(r, ac, {
+      persist: (rec) => {
+        if (fails-- > 0) throw new Error("disk full");
+        persisted.push(rec.ts);
+      },
+    }));
+    // While the outbox write failed, the relay position stayed before bell 1.
+    expect(seqWhileFailing === undefined || seqWhileFailing === 0).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(emitted()).toHaveLength(1);
+    const st = JSON.parse(readFileSync(join(dir, "state.json"), "utf8")) as StreamState;
+    expect(st.relay?.seq).toBe(1);
+  });
 
   test("a bell emits the message at once; the next poll does not repeat it", async () => {
     const s = new FakeSlack();
@@ -2218,5 +2251,29 @@ describe("watch --mention (mentionPattern + runStream)", () => {
     s.post("C00000001", { ts: ts(-40), user: "U00000001", text: `<@${B}> for B` });
     expect(await runStream(s, opts({ grep: mentionPattern(B), selfUsers: new Set([B]), selfBots: new Set(["B00000098"]), sinceSec: 120 }))).toBe(0);
     expect(emitted().map((r) => r.text)).toEqual([`<@${B}> for B`]);
+  });
+
+  test("persist (--outbox) failing on a poll: the cursor stays, the next run writes it once", async () => {
+    const s = new FakeSlack();
+    s.post("C00000001", { ts: ts(-30), user: "U00000001", text: `<@${A}> first` });
+    const box = join(dir, "outbox.jsonl");
+    let fail = true;
+    const persist = (rec: StreamMatch): void => {
+      if (fail) throw new Error("disk full");
+      appendOutbox(box, rec);
+    };
+    const o = opts({ grep: mentionPattern(A), sinceSec: 120, persist });
+    await runStream(s, o);
+    expect(existsSync(box)).toBe(false);
+    fail = false;
+    const { sinceSec: _s, ...resume } = o;
+    // The failed run left no cursor past the message, so a plain restart (no --since) still finds it,
+    // and one more restart does not write it again.
+    expect(await runStream(s, resume)).toBe(0);
+    expect(await runStream(s, resume)).toBe(2);
+    const lines = readFileSync(box, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { id: string; text: string });
+    expect(lines.map((l) => l.id)).toEqual([`C00000001:${ts(-30)}`]);
+    expect(lines[0]!.text).toBe(`<@${A}> first`);
+    expect(mentionEventId({ channel: { id: "C00000001" }, ts: ts(-30) })).toBe(`C00000001:${ts(-30)}`);
   });
 });
