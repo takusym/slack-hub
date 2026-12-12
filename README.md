@@ -666,6 +666,10 @@ slack-hub @mybot watch --mention |
   watcher only when the id is in the same message.
 - **No loops.** The identity's own posts are skipped (by user id and bot id).
   Posts by other bots that mention it do count.
+- **DMs: `--dms`.** For an identity whose DMs are all meant for its consumer
+  (a bot account that one agent answers), `--dms` also prints every message in
+  its 1:1 DMs, top-level or in a thread, mention or not (`match: "dm"`). Its own
+  posts are still skipped. It keeps a separate cursor from a plain `--mention`.
 - **No repeats.** The cursor is saved under `$XDG_STATE_HOME/slack-hub/watch/`
   (one file per identity and `--filter`), so a restart or relay reconnect
   resumes without printing anything twice. A mention posted while the watcher

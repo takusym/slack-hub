@@ -2171,6 +2171,35 @@ describe("watch --mention (mentionPattern + runStream)", () => {
     expect(await runStream(s, resume)).toBe(2);
   });
 
+  test("--dms: every DM message from someone else fires, mention or not; channels still need the mention", async () => {
+    const s = new FakeSlack();
+    const dm = "D00000001";
+    s.channels.push({ id: dm, name: dm, isIm: true, user: "U00000001" });
+    s.post(dm, { ts: ts(-50), user: "U00000001", text: "plain DM, no mention" });
+    s.post(dm, { ts: ts(-45), user: A, bot_id: SELF_BOT, text: "my own reply" });
+    s.post(dm, { ts: ts(-40), user: "U00000001", text: "DM thread parent", thread_ts: ts(-40) });
+    s.post(dm, { ts: ts(-35), user: "U00000001", text: "DM thread reply", thread_ts: ts(-40) });
+    s.post("C00000001", { ts: ts(-30), user: "U00000001", text: "channel, no mention" });
+    s.post("C00000001", { ts: ts(-25), user: "U00000001", text: `<@${A}> channel mention` });
+    expect(await runStream(s, opts({ grep: mentionPattern(A), allInDms: true, sinceSec: 120 }))).toBe(0);
+    expect(emitted().map((r) => [r.text, r.match])).toEqual(expect.arrayContaining([
+      ["plain DM, no mention", "dm"],
+      ["DM thread parent", "dm"],
+      ["DM thread reply", "dm"],
+      [`<@${A}> channel mention`, "grep"],
+    ]));
+    expect(emitted()).toHaveLength(4);
+  });
+
+  test("without --dms a DM still needs the mention", async () => {
+    const s = new FakeSlack();
+    s.channels.push({ id: "D00000001", name: "D00000001", isIm: true, user: "U00000001" });
+    s.post("D00000001", { ts: ts(-50), user: "U00000001", text: "plain DM, no mention" });
+    s.post("D00000001", { ts: ts(-40), user: "U00000001", text: `<@${A}> DM mention` });
+    expect(await runStream(s, opts({ grep: mentionPattern(A), sinceSec: 120 }))).toBe(0);
+    expect(emitted().map((r) => r.text)).toEqual([`<@${A}> DM mention`]);
+  });
+
   test("the other bot's watcher wakes only for its own mention", async () => {
     const s = new FakeSlack();
     s.post("C00000001", { ts: ts(-50), user: "U00000001", text: `<@${A}> for A` });
