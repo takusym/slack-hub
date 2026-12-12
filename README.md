@@ -715,6 +715,40 @@ Set `SLACK_RELAY_TRANSPORT=websocket` or `sse` to select one. The configured
 Slack identity reads the messages, and polling fills gaps where the relay
 has no visibility. Use `--once` for a single polling scan.
 
+#### watch --mention — wake when this identity is @mentioned
+
+`slack-hub @mybot watch --mention` takes no target. It prints one JSON line
+per message that @mentions the identity, top-level posts and thread replies
+alike, in every conversation the identity is already a member of. Each line
+has `permalink`, `channel`, `ts`, `thread_ts`, `user` and `text`. Use it to
+connect a bot account to the agent behind it:
+
+```sh
+slack-hub @mybot watch --mention |
+  ay send target-agent --stdin --lines --remark="Slack mention"
+```
+
+- **By user id.** The match is on the identity's own `auth.test` user id
+  (`<@U…>` or `<@U…|label>` in the raw text), never on a display name. A mention
+  of another bot does not match. `@channel`, `@here` and user groups wake the
+  watcher only when the id is in the same message.
+- **No loops.** The identity's own posts are skipped (by user id and bot id).
+  Posts by other bots that mention it do count.
+- **No repeats.** The cursor is saved under `$XDG_STATE_HOME/slack-hub/watch/`
+  (one file per identity and `--filter`), so a restart or relay reconnect
+  resumes without printing anything twice. A mention posted while the watcher
+  was down is printed once, on the next start. `--since` replays from a point
+  in time and ignores the cursor.
+- **Scopes stay as they are.** It reads with the identity's existing
+  `*:history` and `*:read` scopes. A conversation type it may not list is
+  skipped, with a note on stderr.
+- **Transport.** `SLACK_RELAY_URL` / `SLACK_RELAY_TOKEN` must be the relay of
+  *this* identity's Slack app. A relay for another app rings for the wrong
+  channels, and polling then only runs every 5 minutes. Without a relay, or with
+  `--no-relay`, it polls every `--interval` (default `45s`). Polling reaches
+  replies in threads whose parent is at most 3 days old. `--filter` must
+  match as well as the mention.
+
 ### stream — every matching message, across all channels
 
 `slack stream --grep <regex>` watches **every** conversation the identity is in —
