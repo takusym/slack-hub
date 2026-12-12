@@ -18,7 +18,7 @@ import { cmdAuthLogin, cmdAuthLoginChrome, cmdAuthChrome, cmdAuthFirefox, cmdAut
 import { cmdTail, parseSince as parseDuration } from "./tail.ts";
 import { phiDelay, runStream, webClient, type StreamMatch } from "./stream.ts";
 import { relaySubscriber, relayTransport } from "./relay.ts";
-import { RECONCILE_OFF_MS, mentionPattern } from "./watchMention.ts";
+import { RECONCILE_OFF_MS, appendOutbox, mentionPattern } from "./watchMention.ts";
 import { acquirePushLock, askPushMessage, askPushTag, laneAgent, liveAgents, notifyAgent } from "./askPush.ts";
 import { DEFAULT_DIR, initRelay, initReport, relayHealth } from "./relayInit.ts";
 import { agentCommands } from "./agent.ts";
@@ -8975,6 +8975,7 @@ async function main(): Promise<void> {
         .option("once", { type: "boolean", default: false, describe: "Scan once and exit (2 if there are no matches)" })
         .option("interval", { type: "string", default: "45s", describe: "With --mention: poll interval (e.g. 30s, 2m)" })
         .option("relay", { type: "boolean", default: true, describe: "With --mention: use SLACK_RELAY_URL / SLACK_RELAY_TOKEN — they must be the relay of THIS identity's Slack app; --no-relay polls only" })
+        .option("outbox", { type: "string", describe: "With --mention: also append each match ({id: \"channel:ts\", ...}) to this file and fsync it BEFORE the cursor moves or the relay is acknowledged — consume the file, not the pipe, when no mention may be lost" })
         .option("reconcile", { type: "string", default: "5m", describe: "With --mention: while the relay is connected, poll this rarely as a safety net; `off` = no polling while it is up (it still polls every --interval while the relay is down)" }),
       async (argv) => {
         if (argv.mention) {
@@ -9037,6 +9038,7 @@ async function main(): Promise<void> {
             json: argv.format === "jsonl", once: argv.once, intervalMs,
             threadWindowSec: 3 * 86400, threadScanSec: 180, callsPerMin: 40,
             statePath, teamUrl: me.url, identity: me.userId, signal: ac.signal,
+            ...(argv.outbox ? { persist: (rec: StreamMatch) => appendOutbox(argv.outbox!, rec) } : {}),
           }));
         }
         if (argv.target === undefined) {
