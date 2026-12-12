@@ -8976,7 +8976,8 @@ async function main(): Promise<void> {
         .option("interval", { type: "string", default: "45s", describe: "With --mention: poll interval (e.g. 30s, 2m)" })
         .option("relay", { type: "boolean", default: true, describe: "With --mention: use SLACK_RELAY_URL / SLACK_RELAY_TOKEN — they must be the relay of THIS identity's Slack app; --no-relay polls only" })
         .option("outbox", { type: "string", describe: "With --mention: also append each match ({id: \"channel:ts\", ...}) to this file and fsync it BEFORE the cursor moves or the relay is acknowledged — consume the file, not the pipe, when no mention may be lost" })
-        .option("reconcile", { type: "string", default: "5m", describe: "With --mention: while the relay is connected, poll this rarely as a safety net; `off` = no polling while it is up (it still polls every --interval while the relay is down)" }),
+        .option("reconcile", { type: "string", default: "5m", describe: "With --mention: while the relay is connected, poll this rarely as a safety net; `off` = no polling while it is up (it still polls every --interval while the relay is down)" })
+        .option("dms", { type: "boolean", default: false, describe: "With --mention: also print every message in the identity's 1:1 DMs (top-level or in a thread), mention or not — for an identity whose DMs are all meant for its consumer" }),
       async (argv) => {
         if (argv.mention) {
           if (argv.target !== undefined) {
@@ -9013,7 +9014,8 @@ async function main(): Promise<void> {
             process.exit(1);
           }
           const key = createHash("sha256")
-            .update(JSON.stringify(["mention", me.url, me.userId, argv.filter]))
+            // --dms prints more, so it keeps its own cursor; without it the key is unchanged.
+            .update(JSON.stringify(["mention", me.url, me.userId, argv.filter, ...(argv.dms ? ["dms"] : [])]))
             .digest("hex").slice(0, 16);
           const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
           const statePath = join(namedDir(stateHome), "watch", `mention-${key}.json`);
@@ -9031,6 +9033,7 @@ async function main(): Promise<void> {
           setRateLimitWait(0);
           process.exit(await runStream(webClient(token, cookie), {
             grep,
+            ...(argv.dms ? { allInDms: true } : {}),
             ...(sinceSec !== undefined ? { sinceSec } : {}),
             ...(relay ? { relay } : { pollReason: argv.relay ? "SLACK_RELAY_URL / SLACK_RELAY_TOKEN not set" : "--no-relay" }),
             selfUsers: new Set([me.userId].filter(Boolean)),
