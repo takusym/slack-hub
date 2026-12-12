@@ -669,11 +669,15 @@ slack-hub @mybot watch --mention |
 - **No repeats.** The cursor is saved under `$XDG_STATE_HOME/slack-hub/watch/`
   (one file per identity and `--filter`), so a restart or relay reconnect
   resumes without printing anything twice. A mention posted while the watcher
-  was down is printed once, on the next start. `--since` replays from a point
-  in time and ignores the cursor.
+  was down is printed once, on the next start. As with `stream`, one corner is
+  at-least-once: a crash between printing a match and saving the cursor
+  repeats that line, so a consumer that must never act twice dedupes on
+  `channel.id + ts`. `--since` replays from a point in time and ignores the
+  cursor.
 - **Scopes stay as they are.** It reads with the identity's existing
   `*:history` and `*:read` scopes. A conversation type it may not list is
-  skipped, with a note on stderr.
+  skipped, with a note on stderr; one it may list but not read (e.g. group DMs
+  without `mpim:history`) is skipped per conversation.
 - **Transport.** `SLACK_RELAY_URL` / `SLACK_RELAY_TOKEN` must be the relay of
   *this* identity's Slack app. A relay for another app rings for the wrong
   channels, and polling then only runs every 5 minutes. Without a relay, or with
