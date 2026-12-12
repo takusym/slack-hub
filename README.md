@@ -674,6 +674,16 @@ slack-hub @mybot watch --mention |
   repeats that line, so a consumer that must never act twice dedupes on
   `channel.id + ts`. `--since` replays from a point in time and ignores the
   cursor.
+- **Nothing lost on a crash: `--outbox <file>`.** Each match is appended to the
+  file as `{id: "channel:ts", ...}` and fsynced *before* the cursor moves or
+  the relay bell is acknowledged. If the write fails, the message stays
+  unhandled and is read again. A consumer that reads the outbox (instead of
+  the pipe) and keeps its own record of the ids it has delivered gets every
+  mention at least once, across crashes of either side.
+- **Catch-up after downtime.** On start the stream polls every conversation
+  from its saved cursor, and the relay replays its kept bells (1 hour) from the
+  saved sequence number. If the relay can no longer serve that point, it
+  reports a gap and the stream polls everything again.
 - **Scopes stay as they are.** It reads with the identity's existing
   `*:history` and `*:read` scopes. A conversation type it may not list is
   skipped, with a note on stderr; one it may list but not read (e.g. group DMs
