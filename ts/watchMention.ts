@@ -16,3 +16,7 @@ export function mentionPattern(userId: string, filter = ""): RegExp {
   new RegExp(filter); // a bad --filter fails here, with its own message
   return new RegExp(`^(?=[\\s\\S]*${mention})(?=[\\s\\S]*?(?:${filter}))`);
 }
+
+/** `--reconcile off`: no safety-net poll while the relay is connected. A day
+ *  rather than Infinity, since the stream's wait ends up in setTimeout. */
+export const RECONCILE_OFF_MS = 86_400_000;

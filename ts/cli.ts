@@ -18,7 +18,7 @@ import { cmdAuthLogin, cmdAuthLoginChrome, cmdAuthChrome, cmdAuthFirefox, cmdAut
 import { cmdTail, parseSince as parseDuration } from "./tail.ts";
 import { phiDelay, runStream, webClient, type StreamMatch } from "./stream.ts";
 import { relayNotice, relaySubscriber, relayTransport, UPDATE_CLI } from "./relay.ts";
-import { mentionPattern } from "./watchMention.ts";
+import { RECONCILE_OFF_MS, mentionPattern } from "./watchMention.ts";
 import { acquirePushLock, askPushMessage, askPushTag, laneAgent, liveAgents, notifyAgent } from "./askPush.ts";
 import { DEFAULT_DIR, initRelay, initReport, relayHealth } from "./relayInit.ts";
 import { agentCommands } from "./agent.ts";
@@ -8988,7 +8988,8 @@ async function main(): Promise<void> {
         .option("since", { type: "string", describe: "Replay from this long ago (e.g. 30m)" })
         .option("once", { type: "boolean", default: false, describe: "Scan once and exit (2 if there are no matches)" })
         .option("interval", { type: "string", default: "45s", describe: "With --mention: poll interval (e.g. 30s, 2m)" })
-        .option("relay", { type: "boolean", default: true, describe: "With --mention: use SLACK_RELAY_URL / SLACK_RELAY_TOKEN — they must be the relay of THIS identity's Slack app; --no-relay polls only" }),
+        .option("relay", { type: "boolean", default: true, describe: "With --mention: use SLACK_RELAY_URL / SLACK_RELAY_TOKEN — they must be the relay of THIS identity's Slack app; --no-relay polls only" })
+        .option("reconcile", { type: "string", default: "5m", describe: "With --mention: while the relay is connected, poll this rarely as a safety net; `off` = no polling while it is up (it still polls every --interval while the relay is down)" }),
       async (argv) => {
         if (argv.mention) {
           if (argv.target !== undefined) {
@@ -8997,9 +8998,13 @@ async function main(): Promise<void> {
           }
           let sinceSec: number | undefined;
           let intervalMs: number;
+          let reconcileMs: number;
           try {
             sinceSec = argv.since === undefined ? undefined : parseDuration(argv.since);
             intervalMs = parseDuration(argv.interval) * 1000;
+            // `off`: a day, not Infinity — the wait goes to setTimeout, which
+            // fires at once for anything past 2^31 ms.
+            reconcileMs = argv.reconcile === "off" ? RECONCILE_OFF_MS : parseDuration(argv.reconcile) * 1000;
           } catch (e) {
             console.error(`slack watch --mention: ${e instanceof Error ? e.message : String(e)}`);
             process.exit(1);
@@ -9030,7 +9035,7 @@ async function main(): Promise<void> {
           const relay = argv.relay && !argv.once && url && relayToken ? {
             url, subscribe: relaySubscriber(url, relayToken, undefined, {
               transport: relayTransport(process.env.SLACK_RELAY_TRANSPORT),
-            }), reconcileMs: 300_000,
+            }), reconcileMs,
           } : undefined;
           console.error(`slack watch --mention: @${me.user} (${me.userId}); state ${statePath}`);
           const ac = new AbortController();
