@@ -681,7 +681,10 @@ slack-hub @mybot watch --mention |
 - **Transport.** `SLACK_RELAY_URL` / `SLACK_RELAY_TOKEN` must be the relay of
   *this* identity's Slack app. A relay for another app rings for the wrong
   channels, and polling then only runs every 5 minutes. Without a relay, or with
-  `--no-relay`, it polls every `--interval` (default `45s`). Polling reaches
+  `--no-relay`, it polls every `--interval` (default `45s`). While the relay is
+  connected it still polls every `--reconcile` (default `5m`) as a safety net;
+  `--reconcile off` turns that off, and polling then runs only while the relay
+  is down. Polling reaches
   replies in threads whose parent is at most 3 days old. `--filter` must
   match as well as the mention.
 
