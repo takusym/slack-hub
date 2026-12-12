@@ -18,6 +18,7 @@ import { cmdAuthLogin, cmdAuthLoginChrome, cmdAuthChrome, cmdAuthFirefox, cmdAut
 import { cmdTail, parseSince as parseDuration } from "./tail.ts";
 import { phiDelay, runStream, webClient, type StreamMatch } from "./stream.ts";
 import { relaySubscriber, relayTransport } from "./relay.ts";
+import { RECONCILE_OFF_MS, mentionPattern } from "./watchMention.ts";
 import { acquirePushLock, askPushMessage, askPushTag, laneAgent, liveAgents, notifyAgent } from "./askPush.ts";
 import { DEFAULT_DIR, initRelay, initReport, relayHealth } from "./relayInit.ts";
 import { agentCommands } from "./agent.ts";
@@ -8963,15 +8964,85 @@ async function main(): Promise<void> {
         .demandCommand(1, "Specify a relay subcommand (init, health)"),
     )
     .command(
-      "watch <target>",
-      "Watch new messages in one Slack thread or existing DM",
+      "watch [target]",
+      "Watch new messages in one Slack thread or existing DM, or (--mention) every @mention of the identity",
       (y) => y
-        .positional("target", { type: "string", demandOption: true, describe: "Thread permalink, #channel:<ts>, or existing DM (e.g. @alice or D…)" })
+        .positional("target", { type: "string", describe: "Thread permalink, #channel:<ts>, or existing DM (e.g. @alice or D…); none with --mention" })
+        .option("mention", { type: "boolean", default: false, describe: "Print each message that @mentions this identity (by its user id), top-level or in a thread, in every conversation it is a member of" })
         .option("filter", { type: "string", default: "", describe: "Regex matched against message text" })
         .option("format", { choices: ["jsonl", "text"] as const, default: "jsonl", describe: "Output format" })
         .option("since", { type: "string", describe: "Replay from this long ago (e.g. 30m)" })
-        .option("once", { type: "boolean", default: false, describe: "Scan once and exit (2 if there are no matches)" }),
+        .option("once", { type: "boolean", default: false, describe: "Scan once and exit (2 if there are no matches)" })
+        .option("interval", { type: "string", default: "45s", describe: "With --mention: poll interval (e.g. 30s, 2m)" })
+        .option("relay", { type: "boolean", default: true, describe: "With --mention: use SLACK_RELAY_URL / SLACK_RELAY_TOKEN — they must be the relay of THIS identity's Slack app; --no-relay polls only" })
+        .option("reconcile", { type: "string", default: "5m", describe: "With --mention: while the relay is connected, poll this rarely as a safety net; `off` = no polling while it is up (it still polls every --interval while the relay is down)" }),
       async (argv) => {
+        if (argv.mention) {
+          if (argv.target !== undefined) {
+            console.error("slack watch --mention: takes no target — it watches every conversation the identity is a member of");
+            process.exit(1);
+          }
+          let sinceSec: number | undefined;
+          let intervalMs: number;
+          let reconcileMs: number;
+          try {
+            sinceSec = argv.since === undefined ? undefined : parseDuration(argv.since);
+            intervalMs = parseDuration(argv.interval) * 1000;
+            // `off`: a day, not Infinity — the wait goes to setTimeout, which
+            // fires at once for anything past 2^31 ms.
+            reconcileMs = argv.reconcile === "off" ? RECONCILE_OFF_MS : parseDuration(argv.reconcile) * 1000;
+          } catch (e) {
+            console.error(`slack watch --mention: ${e instanceof Error ? e.message : String(e)}`);
+            process.exit(1);
+          }
+          const token = tok(argv as W);
+          const cookie = ck(argv as W);
+          let me: Awaited<ReturnType<typeof authScopes>>;
+          try {
+            me = await authScopes(token, cookie);
+          } catch (e) {
+            console.error(`slack watch --mention: fatal: ${e instanceof Error ? e.message : String(e)}`);
+            process.exit(3);
+          }
+          let grep: RegExp;
+          try {
+            grep = mentionPattern(me.userId, argv.filter);
+          } catch (e) {
+            console.error(`slack watch --mention: ${e instanceof Error ? e.message : String(e)}`);
+            process.exit(1);
+          }
+          const key = createHash("sha256")
+            .update(JSON.stringify(["mention", me.url, me.userId, argv.filter]))
+            .digest("hex").slice(0, 16);
+          const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+          const statePath = join(namedDir(stateHome), "watch", `mention-${key}.json`);
+          const url = process.env.SLACK_RELAY_URL;
+          const relayToken = process.env.SLACK_RELAY_TOKEN;
+          const relay = argv.relay && !argv.once && url && relayToken ? {
+            url, subscribe: relaySubscriber(url, relayToken, undefined, {
+              transport: relayTransport(process.env.SLACK_RELAY_TRANSPORT),
+            }), reconcileMs,
+          } : undefined;
+          console.error(`slack watch --mention: @${me.user} (${me.userId}); state ${statePath}`);
+          const ac = new AbortController();
+          process.on("SIGINT", () => ac.abort());
+          process.on("SIGTERM", () => ac.abort());
+          setRateLimitWait(0);
+          process.exit(await runStream(webClient(token, cookie), {
+            grep,
+            ...(sinceSec !== undefined ? { sinceSec } : {}),
+            ...(relay ? { relay } : { pollReason: argv.relay ? "SLACK_RELAY_URL / SLACK_RELAY_TOKEN not set" : "--no-relay" }),
+            selfUsers: new Set([me.userId].filter(Boolean)),
+            selfBots: new Set([me.botId].filter(Boolean)),
+            json: argv.format === "jsonl", once: argv.once, intervalMs,
+            threadWindowSec: 3 * 86400, threadScanSec: 180, callsPerMin: 40,
+            statePath, teamUrl: me.url, identity: me.userId, signal: ac.signal,
+          }));
+        }
+        if (argv.target === undefined) {
+          console.error("slack watch: give a thread permalink, #channel:<ts> or an existing DM — or --mention");
+          process.exit(1);
+        }
         const grep = new RegExp(argv.filter);
         const sinceSec = argv.since === undefined ? undefined : parseDuration(argv.since);
         const token = tok(argv as W);

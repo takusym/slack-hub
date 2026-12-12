@@ -12,6 +12,7 @@ import {
 import { RelayAuthError, type Doorbell, type RelayHandlers, type Subscribe } from "../ts/relay.ts";
 import { RateLimitError, type Json } from "../ts/slack.ts";
 import { startMock, type MockHandle } from "./mock.ts";
+import { mentionPattern } from "../ts/watchMention.ts";
 
 type Msg = Record<string, Json>;
 
@@ -2083,5 +2084,65 @@ describe("polling fallback against the mock Slack API", () => {
       ["C00000001", (T0 + 30 - 5).toFixed(6)],                          // the idle DM: not read
     ]);
     expect(err.some((l) => l.includes("WARNING: polling mode (no relay configured)"))).toBe(true);
+  });
+});
+
+describe("watch --mention (mentionPattern + runStream)", () => {
+  const A = "U00000099"; // the watching bot's user id (SELF)
+  const B = "U00000098"; // another bot
+
+  test("pattern: <@ID> and <@ID|label> match; a longer id, another bot, broadcasts do not", () => {
+    const re = mentionPattern(A);
+    expect(re.test(`hi <@${A}> there`)).toBe(true);
+    expect(re.test(`hi <@${A}|mybot> there`)).toBe(true);
+    expect(re.test(`hi <@${A}0>`)).toBe(false);
+    expect(re.test(`hi <@${B}>`)).toBe(false);
+    expect(re.test("<!channel> <!here> <!everyone> <!subteam^S00000001>")).toBe(false);
+    expect(re.test(`<!here> and <@${A}>`)).toBe(true);
+    expect(re.test(`@mybot by name only`)).toBe(false);
+  });
+
+  test("pattern: --filter must match as well, in any order", () => {
+    const re = mentionPattern(A, "deploy|ship");
+    expect(re.test(`deploy\nnow <@${A}>`)).toBe(true);
+    expect(re.test(`<@${A}> please ship`)).toBe(true);
+    expect(re.test(`<@${A}> hello`)).toBe(false);
+    expect(() => mentionPattern("alice")).toThrow();
+    expect(() => mentionPattern(A, "(")).toThrow();
+  });
+
+  test("top-level and thread mentions fire once; own posts, other bots' mentions and broadcasts do not; a restart repeats nothing", async () => {
+    const s = new FakeSlack();
+    const ch = "C00000001";
+    s.post(ch, { ts: ts(-50), user: "U00000001", text: `<@${A}> top-level` });
+    s.post(ch, { ts: ts(-45), user: "U00000001", text: "parent", thread_ts: ts(-45) });
+    s.post(ch, { ts: ts(-40), user: "U00000002", text: `<@${A}|mybot> in thread`, thread_ts: ts(-45) });
+    s.post(ch, { ts: ts(-35), user: "U00000001", text: `<@${B}> for the other bot` });
+    s.post(ch, { ts: ts(-30), user: "U00000001", text: "<!here> everyone" });
+    s.post(ch, { ts: ts(-25), user: A, bot_id: SELF_BOT, text: `I am <@${A}>` });
+    s.post(ch, { ts: ts(-20), bot_id: "B00000098", username: "otherbot", text: `<@${A}> from a bot` });
+    const o = opts({ grep: mentionPattern(A), sinceSec: 120 });
+    expect(await runStream(s, o)).toBe(0);
+    // Top-level posts first, then thread replies (a channel's threads are read after its history).
+    expect(emitted().map((r) => [r.type, r.ts, r.thread_ts])).toEqual([
+      ["message", ts(-50), null],
+      ["message", ts(-20), null],
+      ["reply", ts(-40), ts(-45)],
+    ]);
+    const first = out.length;
+    // Restart from the saved cursor: nothing again, a new mention once.
+    s.post(ch, { ts: ts(-5), user: "U00000001", text: `<@${A}> after restart`, thread_ts: ts(-45) });
+    const { sinceSec: _s, ...resume } = o;
+    expect(await runStream(s, resume)).toBe(0);
+    expect(out.slice(first).map((l) => (JSON.parse(l) as StreamMatch).ts)).toEqual([ts(-5)]);
+    expect(await runStream(s, resume)).toBe(2);
+  });
+
+  test("the other bot's watcher wakes only for its own mention", async () => {
+    const s = new FakeSlack();
+    s.post("C00000001", { ts: ts(-50), user: "U00000001", text: `<@${A}> for A` });
+    s.post("C00000001", { ts: ts(-40), user: "U00000001", text: `<@${B}> for B` });
+    expect(await runStream(s, opts({ grep: mentionPattern(B), selfUsers: new Set([B]), selfBots: new Set(["B00000098"]), sinceSec: 120 }))).toBe(0);
+    expect(emitted().map((r) => r.text)).toEqual([`<@${B}> for B`]);
   });
 });
