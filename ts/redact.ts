@@ -117,9 +117,10 @@ export const OWN_RULES: SecretRule[] = [
 ];
 
 let cached: SecretRule[] | undefined;
-/** gitleaks' rules + ours, loaded once. */
+/** gitleaks' rules + ours, loaded once. The file is found from ts/redact.ts
+ *  and from the bundle, dist/cli.js, alike: both sit beside ts/ in the package. */
 export function secretRules(): SecretRule[] {
-  cached ??= [...loadGitleaksRules(readFileSync(new URL("./vendor/gitleaks.toml", import.meta.url), "utf8")), ...OWN_RULES];
+  cached ??= [...loadGitleaksRules(readFileSync(new URL("../ts/vendor/gitleaks.toml", import.meta.url), "utf8")), ...OWN_RULES];
   return cached;
 }
 

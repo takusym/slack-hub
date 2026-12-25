@@ -2560,7 +2560,9 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
   // to the channel's last message. Fail-soft throughout: a bot token without
   // history scope can still send; only the preview degrades.
   let lastText = "";
-  let lastUser = "?";
+  // The last message's author, a name or a user id: only the preview says who,
+  // so only it looks the name up.
+  let lastAuthor: { user?: string; username?: string } = {};
   let threadMsgs: Record<string, Json>[] = [];
   // Author of the destination's TRUE most recent message (thread-scoped for a
   // thread reply, channel-scoped for a top-level send) — feeds the unreplied-warn
@@ -2600,13 +2602,8 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
       const rawMsgs = asArray(ctx.messages).map(asRecord);
       const lastMsg = rawMsgs.filter((m) => m.subtype === undefined || m.subtype === null)[0];
       lastText = typeof lastMsg?.text === "string" ? lastMsg.text : "";
-      // Resolve the author's user ID to a display name for the preview; fall back
-      // to the bot username, then the raw ID. userName() is fail-soft.
-      lastUser = typeof lastMsg?.user === "string"
-        ? await userName(token, lastMsg.user, cookie)
-        : typeof lastMsg?.username === "string"
-        ? lastMsg.username
-        : "?";
+      if (typeof lastMsg?.user === "string") lastAuthor = { user: lastMsg.user };
+      else if (typeof lastMsg?.username === "string") lastAuthor = { username: lastMsg.username };
       const rawLast = rawMsgs[0];
       lastMsgUserId = typeof rawLast?.user === "string" ? rawLast.user : undefined;
       lastMsgBotId = typeof rawLast?.bot_id === "string" ? rawLast.bot_id : undefined;
@@ -2729,6 +2726,11 @@ async function cmdSend(token: string, args: SendArgs): Promise<void> {
         `--------------------------------────────────`,
       ], recipientTz);
     } else {
+      // The author's display name; else the bot username, else "?". userName()
+      // is fail-soft (the raw ID).
+      const lastUser = lastAuthor.user !== undefined
+        ? await userName(token, lastAuthor.user, cookie)
+        : lastAuthor.username ?? "?";
       requireCode(args.code, code, [
         `--- Last message in channel ------------------`,
         `  ${lastUser}: ${maskSecrets(lastText.split("\n")[0] ?? "").slice(0, 100)}`,

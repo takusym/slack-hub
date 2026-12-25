@@ -7,9 +7,10 @@
 //! ppid=,comm= -p <pid>` up the process tree. It runs the same commands
 //! (not /proc) so that both see the same tree; each gets 2 s, as there.
 
-use crate::config::Config;
+use crate::config::{Config, Env};
 use crate::js;
 use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Agent CLIs recognised by process name.
@@ -53,7 +54,11 @@ pub struct Attribution {
 
 /// ts/brand.ts hubEnv: `SLACK_HUB_<key>`, else `SLACK_TERM_<key>`.
 pub fn hub_env<'a>(cfg: &'a Config, key: &str) -> Option<&'a str> {
-    cfg.env.get(&format!("SLACK_HUB_{key}")).or_else(|| cfg.env.get(&format!("SLACK_TERM_{key}")))
+    env_of(&cfg.env, key)
+}
+
+fn env_of<'a>(env: &'a Env, key: &str) -> Option<&'a str> {
+    env.get(&format!("SLACK_HUB_{key}")).or_else(|| env.get(&format!("SLACK_TERM_{key}")))
 }
 
 /// attributionEnabled: unless SLACK_HUB_ATTRIBUTION is 0, off, false or no.
@@ -64,12 +69,12 @@ pub fn attribution_enabled(cfg: &Config) -> bool {
 /// Runs `program args` in `cwd` with the TypeScript's PATH, as spawnSync
 /// with a 2 s timeout: its exit status and stdout (`None` if it could not
 /// start).
-fn run(cfg: &Config, program: &str, args: &[&str], cwd: &std::path::Path) -> Option<(Option<i32>, String)> {
+fn run(env: &Env, program: &str, args: &[&str], cwd: &Path) -> Option<(Option<i32>, String)> {
     use std::io::Read;
     let mut cmd = std::process::Command::new(program);
     cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     // spawnSync searches the PATH of process.env, which the dotenv files may have set.
-    match cfg.env.get("PATH") {
+    match env.get("PATH") {
         Some(p) => cmd.env("PATH", p),
         None => cmd.env_remove("PATH"),
     };
@@ -163,8 +168,8 @@ pub fn run_ps(cfg: &Config, args: &[&str]) -> Option<String> {
 }
 
 /// procInfo: the parent and command name of `pid`, from `ps`.
-fn proc_info(cfg: &Config, pid: u32) -> Option<(u32, String)> {
-    let (_, out) = run(cfg, "ps", &["-o", "ppid=,comm=", "-p", &pid.to_string()], &cfg.cwd)?;
+fn proc_info(env: &Env, cwd: &Path, pid: u32) -> Option<(u32, String)> {
+    let (_, out) = run(env, "ps", &["-o", "ppid=,comm=", "-p", &pid.to_string()], cwd)?;
     let line = js::trim(&out);
     // /^(\d+)\s+(.+)$/
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
@@ -195,11 +200,11 @@ fn parent_pid() -> u32 {
 
 /// findAgentAncestor: the nearest of up to 12 ancestors whose name is a
 /// known agent CLI.
-fn find_agent_ancestor(cfg: &Config) -> Option<(u32, &'static str)> {
+fn find_agent_ancestor(env: &Env, cwd: &Path) -> Option<(u32, &'static str)> {
     let mut pid = parent_pid();
     let mut i = 0;
     while i < 12 && pid > 1 {
-        let (ppid, comm) = proc_info(cfg, pid)?;
+        let (ppid, comm) = proc_info(env, cwd, pid)?;
         if let Some(cli) = agent_cli(&comm) {
             return Some((pid, cli));
         }
@@ -254,16 +259,36 @@ fn hostname() -> String {
 }
 
 /// gitBranch: `git rev-parse --abbrev-ref HEAD` in `cwd`, when it succeeds.
-fn git_branch(cfg: &Config) -> Option<String> {
-    let (status, out) = run(cfg, "git", &["rev-parse", "--abbrev-ref", "HEAD"], &cfg.cwd)?;
+fn git_branch(env: &Env, cwd: &Path) -> Option<String> {
+    let (status, out) = run(env, "git", &["rev-parse", "--abbrev-ref", "HEAD"], cwd)?;
     let b = if status == Some(0) { js::trim(&out).to_string() } else { String::new() };
     (!b.is_empty()).then_some(b)
 }
 
 /// captureAttribution.
 pub fn capture_attribution(cfg: &Config) -> Attribution {
-    let env = &cfg.env;
-    let mut cli = hub_env(cfg, "AGENT_CLI").filter(|s| !s.is_empty()).map(str::to_string);
+    capture(&cfg.env, &cfg.cwd)
+}
+
+/// captureAttribution on a thread of its own: `ps` and `git` run while the
+/// lookups before the post are out.
+pub struct StartedAttribution(Option<std::thread::JoinHandle<Attribution>>);
+
+/// Starts it; the values are the ones `capture_attribution` gives.
+pub fn start_attribution(cfg: &Config) -> StartedAttribution {
+    let (env, cwd): (Env, PathBuf) = (cfg.env.clone(), cfg.cwd.clone());
+    StartedAttribution(std::thread::Builder::new().spawn(move || capture(&env, &cwd)).ok())
+}
+
+impl StartedAttribution {
+    /// Waits for it, and captures here if there was no thread to be had.
+    pub fn finish(self, cfg: &Config) -> Attribution {
+        self.0.and_then(|t| t.join().ok()).unwrap_or_else(|| capture_attribution(cfg))
+    }
+}
+
+fn capture(env: &Env, cwd: &Path) -> Attribution {
+    let mut cli = env_of(env, "AGENT_CLI").filter(|s| !s.is_empty()).map(str::to_string);
     if cli.is_none() {
         if let Some(a) = env.truthy("AI_AGENT") {
             cli = a.split('_').next().filter(|s| !s.is_empty()).map(str::to_string);
@@ -272,20 +297,20 @@ pub fn capture_attribution(cfg: &Config) -> Attribution {
     if cli.is_none() && env.get("CLAUDECODE") == Some("1") {
         cli = Some("claude-code".into());
     }
-    let mut agent_pid = positive_int(hub_env(cfg, "AGENT_PID")).or_else(|| positive_int(env.get("CLAUDE_PID")));
+    let mut agent_pid = positive_int(env_of(env, "AGENT_PID")).or_else(|| positive_int(env.get("CLAUDE_PID")));
     if agent_pid.is_none() || cli.is_none() {
-        if let Some((pid, name)) = find_agent_ancestor(cfg) {
+        if let Some((pid, name)) = find_agent_ancestor(env, cwd) {
             agent_pid.get_or_insert(f64::from(pid));
             cli.get_or_insert_with(|| name.to_string());
         }
     }
-    let session = hub_env(cfg, "AGENT_SESSION").filter(|s| !s.is_empty()).or_else(|| env.get("CLAUDE_CODE_SESSION_ID"));
+    let session = env_of(env, "AGENT_SESSION").filter(|s| !s.is_empty()).or_else(|| env.get("CLAUDE_CODE_SESSION_ID"));
     Attribution {
         pid: std::process::id(),
         agent_pid,
         host: hostname(),
-        cwd: cfg.cwd.to_string_lossy().into_owned(),
-        git_branch: git_branch(cfg),
+        cwd: cwd.to_string_lossy().into_owned(),
+        git_branch: git_branch(env, cwd),
         cli,
         session_id: session.filter(|s| !s.is_empty()).map(str::to_string),
     }
@@ -326,6 +351,14 @@ pub fn attribution_metadata(kind: &str, a: &Attribution) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn started_early_it_says_the_same() {
+        let cfg = Config::for_tests(&[("PATH", &std::env::var("PATH").unwrap_or_default()), ("SLACK_HUB_AGENT_SESSION", "s1")]);
+        let started = start_attribution(&cfg).finish(&cfg);
+        assert_eq!(started, capture_attribution(&cfg));
+        assert_eq!(StartedAttribution(None).finish(&cfg), started);
+    }
 
     #[test]
     fn numbers() {

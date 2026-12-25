@@ -151,6 +151,23 @@ describe("send targeting (CLI)", { timeout: 60_000 }, () => {
     expect(r.stderr).toMatch(/--code=[0-9a-f]{4}/);
   });
 
+  test("the last message's author is looked up for the preview, not for a confirmed send", async () => {
+    const lookups = (from: number) => mock.requests.slice(from).filter((q) => q.method === "users.info").length;
+    let before = mock.requests.length;
+    const dry = await run(["send", "#channel-01", "hi there"]);
+    expect(dry.stdout).toContain("  Bob: reply\n");
+    expect(lookups(before)).toBe(1);
+    before = mock.requests.length;
+    const wrong = await run(["send", "#channel-01", "hi there", "--code=zzzz"]);
+    expect(wrong.exitCode).toBe(1);
+    expect(wrong.stdout).toContain("  Bob: reply\n");
+    expect(lookups(before)).toBe(1);
+    before = mock.requests.length;
+    const sent = await run(["send", "#channel-01", "hi there", `--code=${extractCode(dry.stderr)}`]);
+    expect(sent.exitCode).toBe(0);
+    expect(lookups(before)).toBe(0);
+  });
+
   test("message permalink: confirmed send posts with thread_ts", async () => {
     const dry = await run(["send", MSG_PERMALINK, "hi there"]);
     const before = mock.requests.length;

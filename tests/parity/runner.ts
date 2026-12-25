@@ -19,6 +19,7 @@ import { startMock, type InlineFixtures } from "../mock.ts";
 import { markdownToRichText } from "../slack-markdown.ts";
 import { formatJst } from "../../ts/pinlog.ts";
 import { terminalOutput } from "../terminal-output.ts";
+import { parityEnabled } from "./enabled.ts";
 
 export type { InlineFixtures };
 
@@ -44,7 +45,7 @@ export function dump(name: string, outcomes: Record<string, Outcome>): void {
   mkdirSync(DUMP, { recursive: true });
   writeFileSync(join(DUMP, `${name.replace(/[^a-zA-Z0-9]+/g, "_").slice(0, 80)}.json`), JSON.stringify(outcomes, null, 2));
 }
-export const ENABLED = SELF || existsSync(RUST_BIN);
+export const ENABLED = parityEnabled(process.env, existsSync(RUST_BIN));
 
 // Bun keeps a transpiler cache in HOME; keep it out of the HOME under test.
 export const BUN_CACHE = join(tmpdir(), "slack-parity-bun-cache");
@@ -439,9 +440,8 @@ function sideBySide(requests: { at?: number; done?: number }[]): boolean[] {
   });
 }
 
-/** The two outcomes of a case are the same. Requests sent side by side
- *  (ts/cli.ts cmdSend starts its lookups together; the binary sends them one
- *  after another) reach the mock in an order the network decides: a run of
+/** The two outcomes of a case are the same. Requests sent side by side (the
+ *  lookups cmdSend starts together, in both implementations) reach the mock in an order the network decides: a run of
  *  requests that either outcome had in flight together is compared as a
  *  set; every other request in its place. */
 export function same(rs: Outcome, ts: Outcome): void {

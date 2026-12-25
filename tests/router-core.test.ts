@@ -119,6 +119,15 @@ describe("q1: text is kept only for routed messages, until final, at most 7 days
     expect(r.core.messageView(D, m.ts)).toMatchObject({ final: true, text: null });
   });
 
+  test("retention and the next deadline find the oldest route and audit row by index, however long the history", () => {
+    const r = rig();
+    const plan = (q: string, ...b: number[]) => (r.db.query(`EXPLAIN QUERY PLAN ${q}`).all(...b) as { detail: string }[]).map((x) => x.detail).join("; ");
+    expect(plan("DELETE FROM routes WHERE thread_ts <> '' AND at <= ?", T0)).toContain("INDEX routes_at (at<?)");
+    expect(plan("SELECT MIN(at) AS t FROM routes WHERE thread_ts <> ''")).toContain("INDEX routes_at");
+    expect(plan("DELETE FROM audit WHERE at <= ?", T0)).toContain("INDEX audit_at (at<?)");
+    expect(plan("SELECT MIN(at) AS t FROM audit")).toContain("INDEX audit_at");
+  });
+
   test("an idle thread route and old audit rows go after ROUTE_IDLE_MS; channel routes stay; a routed message keeps a thread route", () => {
     const r = rig();
     r.route({ channel: C, thread_ts: "1700000000.000500", to: { b1: "lane:alpha" } });

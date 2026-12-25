@@ -972,8 +972,12 @@ cargo run --manifest-path rs/Cargo.toml --release --bin slack -- news --limit 3
 # (no token needed). Compares stdout, stderr, exit codes, every request and
 # every file left behind.
 cargo build --release --manifest-path rs/Cargo.toml
-bun test tests/parity.test.ts tests/parity/ --timeout 90000
+bun run test:parity                # stops if the binary is missing or older than its source
 ```
+
+`bun run test` is the everyday suite. It leaves the parity cases out even when
+a Rust binary is there (`SLACK_HUB_PARITY=0`); their checks that need no
+binary still run in it.
 
 ## Dependencies
 

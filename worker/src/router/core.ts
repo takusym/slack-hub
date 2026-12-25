@@ -242,7 +242,11 @@ const SCHEMA = [
     at INTEGER NOT NULL, PRIMARY KEY (lane, machine)
   )`,
   "CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, lane TEXT, machine TEXT, detail TEXT)",
+  // Retention and the next alarm look for the oldest row at every entry point.
+  "CREATE INDEX IF NOT EXISTS audit_at ON audit (at)",
   "CREATE TABLE IF NOT EXISTS routes (channel TEXT NOT NULL, thread_ts TEXT NOT NULL, spec TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, thread_ts))",
+  // Exactly the WHERE of those statements: channel routes never expire.
+  "CREATE INDEX IF NOT EXISTS routes_at ON routes (at) WHERE thread_ts <> ''",
   `CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL,
     ts TEXT NOT NULL, thread_ts TEXT, user TEXT NOT NULL, human INTEGER NOT NULL, text TEXT, files TEXT, route TEXT NOT NULL,
