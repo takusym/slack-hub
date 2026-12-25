@@ -7,8 +7,8 @@
 //! a file that cannot be read is the error ts/scope.ts throws.
 
 use crate::config::Config;
-use crate::js;
 use crate::yaml::{self, Js};
+use crate::{js, nodepath};
 use std::path::Path;
 
 /// Why reading settings stopped.
@@ -59,8 +59,16 @@ pub struct Alias {
     pub file: &'static str,
 }
 
-/// `path.posix.normalize`.
+/// `path.normalize` as the JavaScript has it here: `path.posix.normalize`,
+/// or on Windows `path.win32.normalize` (rs/src/nodepath.rs).
 pub fn normalize(p: &str) -> String {
+    normalize_as(p, nodepath::WIN)
+}
+
+fn normalize_as(p: &str, win: bool) -> String {
+    if win {
+        return nodepath::normalize(p);
+    }
     let absolute = p.starts_with('/');
     let trailing = p.ends_with('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -90,10 +98,18 @@ pub fn normalize(p: &str) -> String {
     out
 }
 
-/// `path.join(a, b)`.
+/// `path.join(a, b)`: `\` between the parts on Windows (`path.win32.join`).
 pub fn join(a: &str, b: &str) -> String {
+    join_as(a, b, nodepath::WIN)
+}
+
+fn join_as(a: &str, b: &str, win: bool) -> String {
+    if win {
+        return nodepath::join(&[a, b]);
+    }
     let joined = [a, b].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("/");
-    normalize(&joined)
+    // POSIX here on Windows too: `win` decides, not the platform.
+    normalize_as(&joined, false)
 }
 
 fn path_str(p: &Path) -> Result<String, Fail> {
@@ -132,7 +148,7 @@ pub fn find_scope(cfg: &Config) -> Result<Scope, Fail> {
 
 /// ts/scope.ts findScope(cwd): the same walk from `path.resolve(start)`.
 pub fn find_scope_at(cfg: &Config, start: &str) -> Result<Scope, Fail> {
-    find_scope_from(cfg, &crate::profiles_write::resolve(&cfg.cwd, start))
+    find_scope_from(cfg, &crate::profiles_write::resolve(&cfg.cwd, start).ok_or(Fail::HandBack)?)
 }
 
 fn find_scope_from(cfg: &Config, start: &str) -> Result<Scope, Fail> {
@@ -144,7 +160,9 @@ fn find_scope_from(cfg: &Config, start: &str) -> Result<Scope, Fail> {
                 return Ok(Scope { dir: c, global: false });
             }
         }
-        let up = Path::new(&d).parent().map(|p| p.to_string_lossy().into_owned());
+        // `dirname(d)`, until it gives `d` back (a root, on Windows a drive's
+        // or a UNC share's).
+        let up = if nodepath::WIN { Some(nodepath::dirname(&d)) } else { Path::new(&d).parent().map(|p| p.to_string_lossy().into_owned()) };
         match up {
             Some(up) if up != d => d = up,
             _ => break,
@@ -153,13 +171,32 @@ fn find_scope_from(cfg: &Config, start: &str) -> Result<Scope, Fail> {
     Ok(Scope { dir: global_scope_dir(cfg)?, global: true })
 }
 
+/// Whether reading `path` failed because it is a directory, which bun reports
+/// as `EISDIR: illegal operation on a directory, read`. On Windows the read
+/// fails before that, at the open (a directory opens only with
+/// FILE_FLAG_BACKUP_SEMANTICS), where bun opens it and its read fails
+/// instead: so there it is a directory that opens that way.
+pub fn is_dir_read(e: &std::io::Error, path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        e.raw_os_error() == Some(libc::EISDIR)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // ERROR_ACCESS_DENIED; FILE_FLAG_BACKUP_SEMANTICS.
+        e.raw_os_error() == Some(5) && std::fs::OpenOptions::new().read(true).custom_flags(0x0200_0000).open(path).and_then(|f| f.metadata()).is_ok_and(|m| m.is_dir())
+    }
+}
+
 /// `readFileSync(path, "utf8")`: the text, `Ok(None)` for ENOENT, or the
 /// message Node gives the error.
 pub fn read_file(path: &str) -> Result<Option<String>, Fail> {
     match std::fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| Fail::HandBack),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) if cfg!(unix) && e.raw_os_error() == Some(21) => Err(Fail::Error("EISDIR: illegal operation on a directory, read".into())),
+        Err(e) if is_dir_read(&e, path) => Err(Fail::Error("EISDIR: illegal operation on a directory, read".into())),
         Err(e) if cfg!(unix) && e.raw_os_error() == Some(20) => Err(Fail::Error(format!("ENOTDIR: not a directory, open '{path}'"))),
         Err(_) => Err(Fail::HandBack),
     }
@@ -463,6 +500,15 @@ pub mod tests {
 
     #[test]
     fn paths() {
+        for win in [false, true] {
+            assert_eq!(join_as("a", "b", win) == join("a", "b"), win == nodepath::WIN);
+        }
+        assert_eq!(join_as("C:\\Users\\alice\\.config", "slack-hub", true), "C:\\Users\\alice\\.config\\slack-hub");
+        assert_eq!(join_as("C:/w/./x/..", "settings.yml", true), "C:\\w\\settings.yml");
+        assert_eq!(join_as("\\\\srv\\shr", ".slack-hub", true), "\\\\srv\\shr\\.slack-hub");
+        assert_eq!(normalize_as("C:\\w\\d", true), "C:\\w\\d");
+        assert_eq!(normalize_as("/w/d/", false), "/w/d/");
+        let join = |a: &str, b: &str| join_as(a, b, false);
         assert_eq!(join("/a/b/", "settings.yml"), "/a/b/settings.yml");
         assert_eq!(join("", "settings.yml"), "settings.yml");
         assert_eq!(join("./x/../y", "settings.yml"), "y/settings.yml");

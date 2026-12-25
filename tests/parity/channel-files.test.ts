@@ -11,13 +11,13 @@
 //
 // Most cases drop the quiet-hours clock (SLACK_QUIET_TZ=Invalid/Zone); the
 // ones about it keep it, with the runner normalising its minute.
-import { describe, test, expect } from "../harness.ts";
+import { describe, expect } from "../harness.ts";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
-  ENABLED, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, all, dump, exits, handedBack, has, onATerminal, run, same,
+  caseTest, ENABLED, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, all, dump, exits, handedBack, has, onATerminal, run, same,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
 
@@ -29,7 +29,7 @@ const NATIVE_ENV = SELF ? {} : { SLACK_HUB_PACKAGE_ROOT: ROOT, RUSTIFY_HANDBACK_
 function native(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases.map(q)) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -53,7 +53,7 @@ async function codeFor(c: Case): Promise<string> {
 function confirmed(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases.map(q)) {
-      test(c.name, { timeout: 90_000 }, async () => {
+      caseTest(c, 90_000, async () => {
         const code = await codeFor(c);
         const cc = { ...c, args: [...c.args, `--code=${code}`] };
         const tsOut = await run(TS_IMPL, cc);

@@ -14,8 +14,9 @@
 //!
 //! `--grep` runs as an ECMAScript RegExp (rs/src/jsre.rs); one that does not
 //! compile, or whose source JavaScriptCore might write otherwise, is the
-//! JavaScript's. So are Windows (no signals to catch) and delays setTimeout
-//! would warn about.
+//! JavaScript's. So are delays setTimeout would warn about. On Windows,
+//! Ctrl+C (or Ctrl+Break) is the SIGINT and the console closing the SIGTERM
+//! (rs/src/realtime.rs).
 
 use crate::api::{self, Api, AuthScopes};
 use crate::inbox::{self, Incoming};
@@ -26,7 +27,7 @@ use crate::relay::{self, Cursor, Event, Failed, Subscriber};
 use crate::tail::parse_since;
 use crate::yaml::Js;
 use crate::yargs::Argv;
-use crate::{cli, conversations, js, out, resolve, settings};
+use crate::{cli, conversations, js, out, resolve, settings, target};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -439,6 +440,8 @@ struct Opts {
     grep: Grep,
     replies_to: Option<HashSet<String>>,
     channels: Option<Vec<String>>,
+    thread_ts: Option<String>,
+    threads_file: Option<String>,
     self_users: HashSet<String>,
     self_bots: HashSet<String>,
     json: bool,
@@ -510,9 +513,6 @@ fn named_dir(base: &str) -> String {
 }
 
 pub fn run(ready: &Ready, argv: &Argv) -> ! {
-    if cfg!(not(unix)) {
-        out::hand_back()
-    }
     let Ok(mut api) = Api::new(&ready.cfg) else { out::hand_back() };
     match setup(ready, argv, &api) {
         Err(Stop::HandBack) => out::hand_back(),
@@ -521,8 +521,7 @@ pub fn run(ready: &Ready, argv: &Argv) -> ! {
             out::exit(code)
         }
         Ok((opts, token, cookie)) => {
-            #[cfg(unix)]
-            realtime::catch(&[libc::SIGINT, libc::SIGTERM], None);
+            realtime::catch(&[realtime::SIGINT, realtime::SIGTERM], None);
             // The stream schedules around Retry-After itself.
             api.set_rate_limit_wait(0.0);
             let client = Client { api: &api, token, cookie, gap: None, tat: f64::NEG_INFINITY };
@@ -530,6 +529,122 @@ pub fn run(ready: &Ready, argv: &Argv) -> ! {
             out::exit(code)
         }
     }
+}
+
+/// `slack watch <target>` (ts/cli.ts's handler): follow one Slack thread or
+/// existing DM via runStream.
+pub fn watch(ready: &Ready, argv: &Argv) -> ! {
+    let Ok(mut api) = Api::new(&ready.cfg) else { out::hand_back() };
+    match watch_setup(ready, argv, &api) {
+        Err(Stop::HandBack) => out::hand_back(),
+        Err(Stop::Exit(m, code)) => {
+            out::err(&m);
+            out::exit(code)
+        }
+        Ok((opts, token, cookie)) => {
+            realtime::catch(&[realtime::SIGINT, realtime::SIGTERM], None);
+            api.set_rate_limit_wait(0.0);
+            let client = Client { api: &api, token, cookie, gap: None, tat: f64::NEG_INFINITY };
+            let code = Stream::new(&ready.cfg, client, opts, argv).run();
+            out::exit(code)
+        }
+    }
+}
+
+fn watch_setup(ready: &Ready, argv: &Argv, api: &Api) -> Result<(Opts, String, Option<String>), Stop> {
+    // `--mention` (ts/watchMention.ts) is not ported, and the error for neither
+    // `--mention` nor a target is ts/cli.ts's to print.
+    if cli::flag(argv, "mention") || cli::opt_str(argv, "target").ok_or(Stop::HandBack)?.is_none() {
+        return Err(Stop::HandBack);
+    }
+    let filter = cli::opt_str(argv, "filter").ok_or(Stop::HandBack)?.ok_or(Stop::HandBack)?;
+    // An invalid pattern's error is JavaScriptCore's to word.
+    let re = grep_regex(&filter, "").map_err(|()| Stop::HandBack)?;
+    let since_sec = match cli::opt_str(argv, "since").ok_or(Stop::HandBack)? {
+        None => None,
+        Some(s) => Some(parse_since(&s).map_err(|e| Stop::Exit(e, 1))?),
+    };
+    let token = ready.token.clone().ok_or(Stop::HandBack)?;
+    ready.tok();
+    let cookie = ready.cookie.clone();
+    let target_arg = cli::opt_str(argv, "target").ok_or(Stop::HandBack)?.ok_or(Stop::HandBack)?;
+    let parsed = match target::parse_target_thread(&ready.cfg, &target_arg, true) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(Stop::Exit(e, 1)),
+        Err(_) => return Err(Stop::HandBack),
+    };
+    let thread_ts = parsed.ts.filter(|s| !s.is_empty());
+    let channel = match resolve::resolve_channel_existing_dm(api, &token, &parsed.r#ref, cookie.as_deref()) {
+        Ok(id) => id,
+        Err(api::Fail::HandBack) => return Err(Stop::HandBack),
+        Err(e) => return Err(Stop::Exit(e.message(), 1)),
+    };
+    if thread_ts.is_none() && !channel.starts_with('D') && !channel.starts_with('G') {
+        return Err(Stop::Exit("watch requires a thread permalink or an existing DM".into(), 1));
+    }
+    if thread_ts.is_none() {
+        let probe = Client { api, token: token.clone(), cookie: cookie.clone(), gap: None, tat: f64::NEG_INFINITY };
+        let listed = match probe.list_channels(Some(std::slice::from_ref(&channel))) {
+            Ok(ch) => ch,
+            Err(E::HandBack) => return Err(Stop::HandBack),
+            Err(e) => return Err(Stop::Exit(e.text(), 1)),
+        };
+        if !listed.iter().any(|c| c.is_im || c.is_mpim) {
+            return Err(Stop::Exit("watch requires a thread permalink or an existing DM".into(), 1));
+        }
+    }
+    let me = match api.auth_scopes(&token, cookie.as_deref()) {
+        Ok(a) => me_of(&a).ok_or(Stop::HandBack)?,
+        Err(api::Fail::HandBack) => return Err(Stop::HandBack),
+        Err(e) => return Err(Stop::Exit(e.message(), 1)),
+    };
+    let key = vec![json!(me.url), json!(me.user_id), json!(channel), json!(thread_ts), json!(regexp_source(&filter))];
+    let digest = ring::digest::digest(&ring::digest::SHA256, js::stringify(&Value::Array(key)).as_bytes());
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let env = |k: &str| ready.cfg.env.get(k).map(str::to_string);
+    let state_home = match env("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => settings::join(&settings::join(ready.cfg.homedir().to_str().ok_or(Stop::HandBack)?, ".local"), "state"),
+    };
+    let state_path = settings::join(&settings::join(&named_dir(&state_home), "watch"), &format!("{}.json", &hex[..16]));
+    let once = cli::flag(argv, "once");
+    let format = cli::opt_str(argv, "format").ok_or(Stop::HandBack)?.ok_or(Stop::HandBack)?;
+    let relay_url = env("SLACK_RELAY_URL").filter(|s| !s.is_empty());
+    let relay_token = env("SLACK_RELAY_TOKEN").filter(|s| !s.is_empty());
+    let relay = match (&relay_url, &relay_token) {
+        (Some(u), Some(t)) if !once => {
+            Some(RelayOpts { url: u.clone(), subscriber: Some(Subscriber::new(u, t, relay::transport(env("SLACK_RELAY_TRANSPORT").as_deref()))), reconcile_ms: 300_000.0 })
+        }
+        _ => None,
+    };
+    let self_users: HashSet<String> = [me.user_id.clone()].into_iter().filter(|s| !s.is_empty()).collect();
+    let self_bots: HashSet<String> = [me.bot_id.clone()].into_iter().filter(|s| !s.is_empty()).collect();
+    Ok((
+        Opts {
+            grep: re,
+            replies_to: None,
+            channels: Some(vec![channel]),
+            thread_ts,
+            threads_file: None,
+            self_users,
+            self_bots,
+            json: format == "jsonl",
+            reactions: false,
+            inbox: None,
+            once,
+            since_sec,
+            interval_ms: 45_000.0,
+            thread_window_sec: 3.0 * 86400.0,
+            state_path,
+            team_url: me.url,
+            identity: me.user_id,
+            poll_reason: None,
+            relay,
+            thread_scan_sec: 180.0,
+        },
+        token,
+        cookie,
+    ))
 }
 
 /// The handler up to runStream: options, identity, `--replies-to`,
@@ -687,6 +802,8 @@ fn setup(ready: &Ready, argv: &Argv, api: &Api) -> Result<(Opts, String, Option<
             grep: re,
             replies_to,
             channels,
+            thread_ts: None,
+            threads_file: cli::opt_str(argv, "threads-file").ok_or(Stop::HandBack)?,
             self_users,
             self_bots,
             json: json_out,
@@ -795,10 +912,7 @@ impl<'a> Stream<'a> {
 
     fn save(&self) -> Result<(), E> {
         let path = &self.opts.state_path;
-        let dir = crate::scope::dirname(path);
-        if !std::path::Path::new(&dir).is_dir() {
-            std::fs::create_dir_all(&dir).map_err(|e| fs_error(&e, "mkdir", &dir))?;
-        }
+        mkdir_p(&dirname(path))?;
         let tmp = format!("{path}.tmp-{}", std::process::id());
         std::fs::write(&tmp, js::stringify(&Value::Object(self.state.clone()))).map_err(|e| fs_error(&e, "open", &tmp))?;
         std::fs::rename(&tmp, path).map_err(|e| E::Other(format!("{} '{tmp}' -> '{path}'", crate::profiles_write::fs_message(&e, "rename", None))))
@@ -863,10 +977,7 @@ impl<'a> Stream<'a> {
     fn acquire_lock(&mut self) -> Result<(), E> {
         let path = &self.opts.state_path;
         let lock = format!("{path}.lock");
-        let dir = crate::scope::dirname(&lock);
-        if !std::path::Path::new(&dir).is_dir() {
-            std::fs::create_dir_all(&dir).map_err(|e| fs_error(&e, "mkdir", &dir))?;
-        }
+        mkdir_p(&dirname(&lock))?;
         let pid = std::process::id().to_string();
         let create = || std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).and_then(|mut f| std::io::Write::write_all(&mut f, pid.as_bytes()));
         if create().is_err() {
@@ -921,6 +1032,11 @@ impl<'a> Stream<'a> {
         let uid = str_of(m, "user").to_string();
         let bid = str_of(m, "bot_id").to_string();
         let tts = str_of(m, "thread_ts").to_string();
+        if let Some(root) = &self.opts.thread_ts {
+            if !is_reply || tts != *root {
+                return Ok(false);
+            }
+        }
         if let Some(ids) = &self.opts.replies_to {
             if is_reply && !tts.is_empty() && (ids.contains(&uid) || ids.contains(&bid)) {
                 let key = format!("{}:{tts}", ch.id);
@@ -946,7 +1062,8 @@ impl<'a> Stream<'a> {
         if self.state.get("seen").and_then(|s| s.get(&key)).is_some() {
             return Ok(false);
         }
-        if self.opts.relay.is_some() && !self.opts.once {
+        let tracked_broadcast = self.opts.threads_file.is_some() && str_of(m, "subtype") == "thread_broadcast";
+        if tracked_broadcast || (self.opts.relay.is_some() && !self.opts.once) {
             obj_entry(&mut self.state, "seen").insert(key, json!(num(&ts)));
         }
         let thread_ts = if tts.is_empty() { None } else { Some(tts.clone()) };
@@ -1112,9 +1229,49 @@ impl<'a> Stream<'a> {
 
     // ── scanning ──
 
+    /// Read a registered thread directly, without looking for its parent in history.
+    fn scan_thread(&mut self, ch: &ChannelRef, root: &str, start: f64, horizon: f64, tracked: bool) -> Result<(), E> {
+        let saved = self.st(&ch.id).get("threads").and_then(|t| t.get(root)).map(|c| num_v(Some(c)));
+        if tracked && saved.is_none() {
+            obj_entry(self.st(&ch.id), "threads").insert(root.into(), json!(fmt(start)));
+            self.save()?;
+        }
+        let cursor = saved.unwrap_or(start);
+        if tracked && cursor >= horizon {
+            return Ok(());
+        }
+        let ids = self.opts.replies_to.clone();
+        let check = ids.as_ref().is_some_and(|ids| self.known_member(ch, ids, root, None).is_none());
+        let key = format!("{}:{root}", ch.id);
+        let from = if check { cursor.min(self.not_joined.as_ref().and_then(|n| n.get(&key)).copied().unwrap_or(0.0)) } else { cursor };
+        let mut replies = self.all_replies(&ch.id, root, &fmt(from))?;
+        replies.sort_by(|a, b| num(str_of(a, "ts")).total_cmp(&num(str_of(b, "ts"))));
+        let parent = replies.iter().find(|r| str_of(r, "ts") == root);
+        if let (true, Some(ids)) = (check, &ids) {
+            self.read_membership(ch, ids, root, &replies);
+        }
+        for reply in &replies {
+            let ts = str_of(reply, "ts");
+            if ts == root || num(ts) <= cursor || num(ts) > horizon {
+                continue;
+            }
+            let hit = self.consider(ch, reply, true, parent)?;
+            obj_entry(self.st(&ch.id), "threads").insert(root.into(), json!(ts));
+            if hit {
+                self.save()?;
+            }
+        }
+        obj_entry(self.st(&ch.id), "threads").insert(root.into(), json!(fmt(cursor.max(horizon))));
+        self.save()
+    }
+
     /// ts/stream.ts scanChannel.
-    fn scan_channel(&mut self, ch: &ChannelRef, now_sec: f64, full: bool) -> Result<(), E> {
+    fn scan_channel(&mut self, ch: &ChannelRef, now_sec: f64, full: bool, tracked: &[String]) -> Result<(), E> {
         let horizon = now_sec - 5.0;
+        if let Some(root) = self.opts.thread_ts.clone() {
+            let since = num_v(self.st(&ch.id).get("since"));
+            return self.scan_thread(ch, &root, since, horizon, false);
+        }
         let window_start = now_sec - self.opts.thread_window_sec;
         let cursor = num_v(self.st(&ch.id).get("cursor"));
         let oldest = if full { cursor.min(window_start) } else { cursor };
@@ -1150,7 +1307,7 @@ impl<'a> Stream<'a> {
         for p in &msgs {
             let pts = str_of(p, "ts").to_string();
             let latest = num(str_of(p, "latest_reply"));
-            if latest == 0.0 || str_of(p, "thread_ts") != pts {
+            if latest == 0.0 || str_of(p, "thread_ts") != pts || tracked.contains(&pts) {
                 continue;
             }
             let tc = {
@@ -1185,7 +1342,7 @@ impl<'a> Stream<'a> {
             threads.insert(pts, json!(fmt(prev.max(latest.min(horizon)))));
         }
         let threads = obj_entry(self.st(&ch.id), "threads");
-        let old: Vec<String> = threads.keys().filter(|k| num(k) < window_start).cloned().collect();
+        let old: Vec<String> = threads.keys().filter(|k| num(k) < window_start && !tracked.contains(k)).cloned().collect();
         for k in old {
             threads.shift_remove(&k);
         }
@@ -1318,6 +1475,10 @@ impl<'a> Stream<'a> {
         }
         let via = js::to_string(js::get(Some(h), "via"));
         self.set_live(true, &via);
+        // Once per connection: the relay's version against ours.
+        if let Some(note) = relay::notice(h, false) {
+            err(&format!("slack stream: {note}"));
+        }
     }
 
     /// Start the relay's thread: ts/stream.ts relayLoop.
@@ -1342,6 +1503,11 @@ impl<'a> Stream<'a> {
         let channel = js::get(Some(bell), "channel");
         if let Some(only) = &self.opts.channels {
             if !only.iter().any(|c| channel == Some(&json!(c))) {
+                return Ok(true);
+            }
+        }
+        if let Some(root) = &self.opts.thread_ts {
+            if js::get(Some(bell), "thread_ts") != Some(&json!(root)) {
                 return Ok(true);
             }
         }
@@ -1451,7 +1617,15 @@ impl<'a> Stream<'a> {
         let tts = str_of(&m, "thread_ts").to_string();
         let bts = js::to_string(bell_ts);
         let is_reply = !tts.is_empty() && tts != bts && str_of(&m, "subtype") != "thread_broadcast";
-        let polled = self.st_get(&ch.id).and_then(|st| if is_reply { st.get("threads").and_then(|t| t.get(&tts)).cloned() } else { st.get("cursor").cloned() });
+        let polled = self.st_get(&ch.id).and_then(|st| {
+            if let Some(root) = &self.opts.thread_ts {
+                st.get("threads").and_then(|t| t.get(root)).cloned()
+            } else if is_reply {
+                st.get("threads").and_then(|t| t.get(&tts)).cloned()
+            } else {
+                st.get("cursor").cloned()
+            }
+        });
         if let Some(p) = polled {
             if num_v(bell_ts) <= num_v(Some(&p)) {
                 return Ok(true);
@@ -1718,6 +1892,8 @@ impl<'a> Stream<'a> {
 
     /// One poll cycle: refresh every tenth, then each channel as planned.
     fn cycle_once(&mut self, now_sec: f64, last_skip: &mut String) -> Result<(), E> {
+        let tracked = self.opts.threads_file.as_deref().map(read_tracked_threads).transpose()?.unwrap_or_default();
+        let start = self.run_start_sec - self.opts.since_sec.unwrap_or(0.0);
         if self.cycle.is_multiple_of(10) {
             self.refresh(now_sec)?;
         }
@@ -1731,26 +1907,44 @@ impl<'a> Stream<'a> {
             if self.skipped.contains(&ch.id) {
                 continue;
             }
-            let mode = plan.get(&ch.id).copied().unwrap_or("full");
-            if mode == "skip" {
-                continue;
-            }
+            let mode = if self.opts.thread_ts.is_some() { "full" } else { plan.get(&ch.id).copied().unwrap_or("full") };
+            let tracked_roots = tracked.get(&ch.id).map_or(&[][..], Vec::as_slice);
+            let mut history_pending = mode != "skip";
+            let mut roots = tracked_roots.iter();
+            let mut root = roots.next();
             let window_start = now_sec - self.opts.thread_window_sec;
-            loop {
-                let idle_due = {
+            while !self.aborted() && (history_pending || root.is_some()) {
+                let idle_due = history_pending && {
                     let st = self.st(&ch.id);
                     mode == "cursor"
                         && st.get("scanned").is_some()
                         && num_v(js::coalesce(st.get("latest"), Some(&json!("0")))) < window_start
                         && now_sec - num_v(st.get("scanned")) >= period_sec
                 };
-                match self.scan_channel(&ch, now_sec, mode == "full") {
+                let result = if history_pending {
+                    self.scan_channel(&ch, now_sec, mode == "full", tracked_roots)
+                } else if let Some(root) = root {
+                    self.scan_thread(&ch, root, start.max(num(root)), now_sec - 5.0, true)
+                } else {
+                    break;
+                };
+                match result {
                     Ok(()) => {
                         if idle_due {
                             self.st(&ch.id).insert("scanned".into(), json!(fmt(now_sec)));
                             self.save()?;
                         }
-                        break;
+                        if history_pending {
+                            history_pending = false;
+                        } else {
+                            root = roots.next();
+                        }
+                    }
+                    Err(E::Other(m)) if !history_pending && (m.contains("thread_not_found") || m.contains("message_not_found") || classify(&m) == "channel") => {
+                        if let Some(ts) = root {
+                            err(&format!("slack stream: cannot read tracked thread {}:{ts}: {m}", ch.id));
+                        }
+                        root = roots.next();
                     }
                     Err(E::RateLimit(after, _)) => {
                         self.cool_down(after);
@@ -1777,6 +1971,26 @@ impl<'a> Stream<'a> {
     }
 }
 
+fn read_tracked_threads(path: &str) -> Result<HashMap<String, Vec<String>>, E> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| E::Fatal(format!("--threads-file: cannot read {path}")))?;
+    let mut tracked: HashMap<String, Vec<String>> = HashMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((channel, root)) = line.split_once(':').filter(|(c, t)| resolve::is_channel_id(c) && settings::is_ts(t)) else {
+            return Err(E::Fatal(format!("--threads-file: {path}:{}: expected CHANNEL_ID:THREAD_TS", i + 1)));
+        };
+        let roots = tracked.entry(channel.into()).or_default();
+        if !roots.iter().any(|ts| ts == root) {
+            roots.push(root.into());
+        }
+    }
+    Ok(tracked)
+}
+
 /// pruneSeen / pruneJoined: entries older than `oldest` go, and the map
 /// with them when it is empty.
 fn prune(state: &mut Map<String, Value>, key: &str, oldest: f64) {
@@ -1790,10 +2004,43 @@ fn prune(state: &mut Map<String, Value>, key: &str, oldest: f64) {
     }
 }
 
+/// `mkdirSync(dir, { recursive: true })`, as bun 1.4 does it on Windows too
+/// (profiles_write::bun_mkdir_on_windows): there the folder of a `--state`
+/// given by its bare name, `.`, is EEXIST.
+fn mkdir_p(dir: &str) -> Result<(), E> {
+    match crate::profiles_write::bun_mkdir_on_windows(dir) {
+        Ok(()) => {}
+        Err(Some(message)) => return Err(E::Other(message)),
+        Err(None) => return Err(E::HandBack),
+    }
+    if !std::path::Path::new(dir).is_dir() {
+        std::fs::create_dir_all(dir).map_err(|e| fs_error(&e, "mkdir", dir))?;
+    }
+    Ok(())
+}
+
 fn fs_error(e: &std::io::Error, syscall: &str, path: &str) -> E {
     E::Other(crate::profiles_write::fs_message(e, syscall, Some(std::path::Path::new(path))))
 }
 
+/// node:path's `dirname`, for the directory to create.
+#[cfg(not(windows))]
+fn dirname(path: &str) -> String {
+    crate::scope::dirname(path)
+}
+
+/// node:path's `dirname` on Windows, which also splits at `\` and keeps a
+/// drive's root (`C:\`).
+#[cfg(windows)]
+fn dirname(path: &str) -> String {
+    match std::path::Path::new(path).parent() {
+        Some(p) if p.as_os_str().is_empty() => ".".into(),
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => path.into(),
+    }
+}
+
+/// `_internals.pidAlive`: `process.kill(pid, 0)` succeeds, or fails with EPERM.
 #[cfg(unix)]
 fn pid_alive(pid: f64) -> bool {
     if !(1.0..=i32::MAX as f64).contains(&pid) || pid.fract() != 0.0 {
@@ -1804,9 +2051,31 @@ fn pid_alive(pid: f64) -> bool {
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
-fn pid_alive(_: f64) -> bool {
-    true
+/// `_internals.pidAlive` on Windows: bun's process.kill(pid, 0) there is
+/// libuv's uv_kill. It opens the process (terminate, query, synchronize) and
+/// asks its exit code: STILL_ACTIVE is alive, and so is an error libuv calls
+/// EPERM (access denied, a privilege not held: the System process, another
+/// user's); any other answer is ESRCH or another error, not alive. Measured
+/// with bun 1.4.0 on windows-latest: pids 1, 2, 3, 8 and 999999999 throw
+/// ESRCH, 4 and 5 (the System process) EPERM.
+#[cfg(windows)]
+pub(crate) fn pid_alive(pid: f64) -> bool {
+    use crate::realtime::win32;
+    if !(1.0..=i32::MAX as f64).contains(&pid) || pid.fract() != 0.0 {
+        return false;
+    }
+    let eperm = || matches!(std::io::Error::last_os_error().raw_os_error(), Some(win32::ERROR_ACCESS_DENIED | win32::ERROR_PRIVILEGE_NOT_HELD));
+    // SAFETY: OpenProcess only opens a handle, which is closed below.
+    let h = unsafe { win32::OpenProcess(win32::PROCESS_TERMINATE | win32::PROCESS_QUERY_INFORMATION | win32::SYNCHRONIZE, 0, pid as u32) };
+    if h.is_null() {
+        return eperm();
+    }
+    let mut code = 0u32;
+    // SAFETY: `h` is an open process handle; `code` is a valid out-pointer.
+    let alive = if unsafe { win32::GetExitCodeProcess(h, &mut code) } == 0 { eperm() } else { code == win32::STILL_ACTIVE };
+    // SAFETY: closing the handle opened above, once.
+    unsafe { win32::CloseHandle(h) };
+    alive
 }
 
 /// ts/stream.ts relayLoop, on its own thread: subscribe, resume where the

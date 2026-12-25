@@ -12,9 +12,9 @@
 //
 // The binary runs with the real package as its root and
 // RUSTIFY_HANDBACK_TRACE set: a hand-back would print the trace line.
-import { describe, test, expect } from "../harness.ts";
+import { describe, expect } from "../harness.ts";
 import {
-  AUTH, ENABLED, ONE, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, ch, dump, exits, has, run, same,
+  caseTest, AUTH, ENABLED, ONE, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, ch, dump, exits, has, run, same,
   type Case, type InlineFixtures, type Outcome,
 } from "./runner.ts";
 
@@ -23,7 +23,7 @@ const NATIVE_ENV = SELF ? {} : { SLACK_HUB_PACKAGE_ROOT: ROOT, RUSTIFY_HANDBACK_
 function nativeParity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();

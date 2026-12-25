@@ -20,7 +20,7 @@
 import { describe, test, expect } from "../harness.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ENABLED, HERE, ONE, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, all, dump, exits, handedBack, has, parity, run, same, type Case, type InlineFixtures, type Outcome, type Route } from "./runner.ts";
+import { ENABLED, WIN, caseTest, HERE, ONE, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, all, dump, exits, handedBack, has, parity, run, same, type Case, type InlineFixtures, type Outcome, type Route } from "./runner.ts";
 import { YAML_CASES, bunReads } from "./settings-yaml.ts";
 
 const THREAD: InlineFixtures = { "conversations.replies": { ok: true, messages: [{ user: "U00000001", ts: "1700000000.000100", text: "root" }] }, "users.info__user=U00000001": { ok: true, user: { id: "U00000001", name: "alice" } } };
@@ -134,7 +134,11 @@ const SETTINGS: Case[] = [
   // Files that cannot be read: the message ts/scope.ts throws, exit 1.
   { name: "settings: a settings.yml that is a directory", args: ["search", "q"], files: { [`${GLOBAL_SETTINGS}/`]: "" }, check: all(exits(1), has("stderr", "settings.yml: EISDIR: illegal operation on a directory, read"), noRequests) },
   { name: "settings: in the nearest .slack-hub/", args: ["news"], files: { "work/.slack-hub/settings.yml/": "" }, check: exits(1) },
-  { name: "settings: SLACK_HUB_HOME is a file", args: ["search", "q"], env: { SLACK_HUB_HOME: "{home}/hub" }, files: { hub: "not a dir" }, check: has("stderr", "ENOTDIR: not a directory, open '") },
+  { name: "settings: SLACK_HUB_HOME is a file", args: ["search", "q"], env: { SLACK_HUB_HOME: "{home}/hub" }, files: { hub: "not a dir" }, check: (o) => {
+    // On Windows a path through a file is one that is not there (ENOENT):
+    // no settings, for the TypeScript as for the binary.
+    if (!WIN) has("stderr", "ENOTDIR: not a directory, open '")(o);
+  } },
   { name: "settings: SLACK_HUB_HOME is a file, with a trailing slash", args: ["thread", "C00000001", "1700000000.000100"], env: { SLACK_HUB_HOME: "{home}/./x/../hub/" }, files: { hub: "not a dir" }, check: exits(1) },
   { name: "settings: unreadable, read first by @who", args: ["@x", "search", "q"], files: { [`${GLOBAL_SETTINGS}/`]: "" }, check: exits(1) },
   { name: "settings: the token is resolved before settings are read", args: ["search", "q"], env: { SLACK_TOKEN: null }, files: { [`${GLOBAL_SETTINGS}/`]: "" }, check: has("stderr", "No Slack token found") },
@@ -212,7 +216,7 @@ parity("parity: dotenv files", DOTENV);
 
 describe.skipIf(!ENABLED || SELF)("parity: writes the middleware refuses", () => {
   for (const c of REFUSALS) {
-    test(c.name, { timeout: 60_000 }, async () => {
+    caseTest(c, 60_000, async () => {
       const tsOut = await run(TS_IMPL, c);
       c.check?.(tsOut);
       const rsOut = await run(RS_IMPL, c, { SLACK_HUB_PACKAGE_ROOT: ROOT });

@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { readlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
-  ENABLED, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, onATerminal, run, same, user,
+  STDIN_TEXT_ON_WINDOWS, backOnWindows, caseTest, ENABLED, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, onATerminal, run, same, user,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
 import { askBuildResolvedText, askBuildText, askBuildVoidText } from "../../ts/ask.ts";
@@ -28,7 +28,7 @@ const NATIVE_ENV = SELF ? {} : { SLACK_HUB_PACKAGE_ROOT: ROOT, RUSTIFY_HANDBACK_
 function familyParity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -52,7 +52,7 @@ async function codeFor(c: Case): Promise<string> {
 function confirmed(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 90_000 }, async () => {
+      caseTest(c, 90_000, async () => {
         const code = await codeFor(c);
         const cc = { ...c, args: [...c.args, `--code=${code}`] };
         const tsOut = await run(TS_IMPL, cc);
@@ -208,8 +208,9 @@ const SCHEDULE: Case[] = [
   { name: "schedule send: in UTC", args: ["schedule", "send", "#general", "x", "--at", AT], env: { TZ: "UTC" }, fixtures: SCHED, check: has("stdout", "10:00:00 UTC (local)") },
   { name: "schedule send: in the Azores", args: ["schedule", "send", "#general", "x", "--at", "2026-12-25T10:00Z"], env: { TZ: "Atlantic/Azores" }, fixtures: SCHED },
   // Without TZ the zone is the one /etc/localtime links to (where it is a
-  // link), on Linux; on macOS the binary hands it back (below).
-  ...(LOCALTIME_LINKED && process.platform === "linux" ? [{ name: "schedule send: the machine's own zone", args: ["schedule", "send", "#general", "x", "--at", AT], env: { TZ: null }, fixtures: SCHED }] : []),
+  // link); on Windows the one Windows is set to. tests/parity/system-zone.test.ts
+  // runs these again with the machine in other zones, on CI.
+  ...(LOCALTIME_LINKED || process.platform === "win32" ? [{ name: "schedule send: the machine's own zone", args: ["schedule", "send", "#general", "x", "--at", AT], env: { TZ: null }, fixtures: SCHED }] : []),
   { name: "schedule send: --at=", args: ["schedule", "send", "#general", "x", "--at="], fixtures: SCHED, check: all(exits(1), has("stderr", "Cannot parse time: \n")) },
   { name: "schedule send: in a thread", args: ["schedule", "send", `#general:${TS1}`, "x", "--at", AT], fixtures: SCHED, check: has("stdout", `  To:      #general (thread ${TS1})\n`) },
   { name: "schedule send: a permalink's thread", args: ["schedule", "send", "https://acme.slack.com/archives/C00000001/p1700000100000100?thread_ts=1700000000.000100&cid=C00000001", "x", "--at", AT], fixtures: SCHED, check: has("stdout", "  To:      C00000001 (thread 1700000000.000100)") },
@@ -311,9 +312,9 @@ const REPLY: Case[] = [
   { name: "reply: no destination", args: ["reply"], fixtures: REPLY_FX, check: all(exits(1), has("stderr", "Error: message is empty")) },
   { name: "reply: a message but no destination", args: ["reply", "", "on it"], fixtures: REPLY_FX, check: all(exits(2), has("stderr", "Error: reply needs a destination (alias, permalink, #chan:<ts>) or --to <permalink>")) },
   { name: "reply: an empty message", args: ["reply", `#general:${TS1}`, " "], fixtures: REPLY_FX, check: all(exits(1), noRequests) },
-  { name: "reply: stdin", args: ["reply", `#general:${TS1}`, "-"], stdin: "from a pipe\n", files: scope("prefix: \"[ops]\"\n"), fixtures: REPLY_FX, check: has("stdout", "  Message: [ops] from a pipe\n") },
-  { name: "reply: stdin with --to", args: ["reply", "--to", LINK1, "-"], stdin: "piped\n", fixtures: REPLY_FX, check: has("stdout", "  Message: piped\n") },
-  { name: "reply: stdin that is `-` itself", args: ["reply", `#general:${TS1}`, "-"], stdin: "-\n", fixtures: REPLY_FX, check: has("stderr", "Error: message is empty") },
+  backOnWindows({ name: "reply: stdin", args: ["reply", `#general:${TS1}`, "-"], stdin: "from a pipe\n", files: scope("prefix: \"[ops]\"\n"), fixtures: REPLY_FX, check: has("stdout", "  Message: [ops] from a pipe\n") }, STDIN_TEXT_ON_WINDOWS),
+  backOnWindows({ name: "reply: stdin with --to", args: ["reply", "--to", LINK1, "-"], stdin: "piped\n", fixtures: REPLY_FX, check: has("stdout", "  Message: piped\n") }, STDIN_TEXT_ON_WINDOWS),
+  backOnWindows({ name: "reply: stdin that is `-` itself", args: ["reply", `#general:${TS1}`, "-"], stdin: "-\n", fixtures: REPLY_FX, check: has("stderr", "Error: message is empty") }, STDIN_TEXT_ON_WINDOWS),
   { name: "reply: an unknown channel", args: ["reply", `#nope:${TS1}`, "x"], fixtures: REPLY_FX, check: exits(1) },
   { name: "reply: restricted, a subscribed thread", args: ["reply", "standup", "on it"], files: scope(`restrict_to_subscriptions: true\nprefix: "[ops]"\n${SUBS}`), fixtures: REPLY_FX, check: has("stdout", "  Message: [ops] on it\n") },
   { name: "reply: restricted, a channel subscription takes its threads", args: ["reply", `#general:${TS2}`, "on it"], files: scope(`restrict_to_subscriptions: true\n${SUBS}`), fixtures: REPLY_FX, check: exits(1) },
@@ -438,9 +439,6 @@ const HANDED_BACK: Route[] = [
   { name: "hand-back: schedule send --at a date JavaScript reads its own way", args: ["schedule", "send", "#general", "x", "--at", "Dec 25 2026"], env: QUIET },
   { name: "hand-back: schedule send --at past 2040", args: ["schedule", "send", "#general", "x", "--at", "2041-06-01T00:00"], env: QUIET },
   { name: "hand-back: schedule send in a zone with two names for one offset", args: ["schedule", "send", "#general", "x", "--at", AT], env: { ...QUIET, TZ: "Europe/Istanbul" } },
-  // Which zone bun on macOS takes for the machine's own is Apple's ICU's
-  // business (rs/src/tz.rs): without TZ the binary hands back there.
-  ...(process.platform === "darwin" ? [{ name: "hand-back: schedule send in the machine's own zone, on macOS", args: ["schedule", "send", "#general", "x", "--at", AT], env: { ...QUIET, TZ: null } }] : []),
   { name: "hand-back: schedule send --at a local time DST skips", args: ["schedule", "send", "#general", "x", "--at", "2026-03-08T02:30"], env: { ...QUIET, TZ: "America/New_York" } },
   { name: "hand-back: schedule send --at given twice", args: ["schedule", "send", "#general", "x", "--at", AT, "--at", AT], env: QUIET },
   { name: "hand-back: reply --prefix given twice", args: ["reply", `#general:${TS1}`, "x", "--prefix", "a", "--prefix", "b"], env: QUIET, fixtures: REPLY_FX, requests: "some" },
@@ -454,13 +452,15 @@ handedBack("parity: the send family's states handed back", HANDED_BACK);
 // is compared (its requests come after the binary's own reads).
 describe.skipIf(!ENABLED || SELF || process.platform === "win32")("parity: reply's stdin survives a hand-back", () => {
   test("the text piped in reaches the JavaScript", { timeout: 60_000 }, async () => {
+    // A name with a capital sigma to compare the text's @alice with: a
+    // hand-back on every system, after the text is read.
     const c: Case = {
-      name: "reply stdin hand-back", args: ["reply", `#D00000001:${TS1}`, "-"], stdin: "piped reply\n", env: { SLACK_HUB_ATTRIBUTION: "off" },
+      name: "reply stdin hand-back", args: ["reply", `#general:${TS1}`, "-"], stdin: "piped reply @alice\n", env: QUIET,
       files: scope("prefix: \"[ops]\"\n"),
-      fixtures: { ...REPLY_FX, ...DM_INFO("D00000001", "U00000001"), "users.info__user=U00000001": user("U00000001", "alice", { tz: "Africa/Casablanca" }) },
+      fixtures: { ...REPLY_FX, "users.list": { ok: true, members: [{ id: "U1", name: "ΣΑΣ" }] } },
     };
     const tsOut = await run(TS_IMPL, c);
-    expect(tsOut.stdout).toContain("Message: [ops] piped reply\n");
+    expect(tsOut.stdout).toContain("Message: [ops] piped reply @alice\n");
     const rsOut = await run(RS_IMPL, c, NATIVE_ENV);
     expect(rsOut.stderr.startsWith("rustify: handed back to the JavaScript\n")).toBe(true);
     expect({ stdout: rsOut.stdout, stderr: rsOut.stderr.replace("rustify: handed back to the JavaScript\n", ""), exit: rsOut.exit }).toEqual({ stdout: tsOut.stdout, stderr: tsOut.stderr, exit: tsOut.exit });

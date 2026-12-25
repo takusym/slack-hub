@@ -225,11 +225,31 @@ fn hostname() -> String {
             let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
             return String::from_utf8_lossy(&buf[..n]).into_owned();
         }
-        String::new()
+        "unknown".into()
     }
-    #[cfg(not(unix))]
+    // bun's os.hostname() on Windows: GetHostNameW into 129 characters (the
+    // DNS host name, which may be longer than COMPUTERNAME, the NetBIOS
+    // name, and keeps its case), Winsock started first; "unknown" if it fails.
+    #[cfg(windows)]
     {
-        std::env::var("COMPUTERNAME").unwrap_or_default()
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAStartup(version: u16, data: *mut u8) -> i32;
+            fn GetHostNameW(name: *mut u16, len: i32) -> i32;
+        }
+        let mut data = [0u8; 512];
+        let mut buf = [0u16; 130];
+        // SAFETY: WSADATA is under 512 bytes; 129 characters and a NUL fit.
+        let ok = unsafe { WSAStartup(0x0202, data.as_mut_ptr()) == 0 && GetHostNameW(buf.as_mut_ptr(), 129) == 0 };
+        if !ok {
+            return "unknown".into();
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        String::new()
     }
 }
 

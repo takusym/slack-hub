@@ -17,13 +17,16 @@ import { diagnoseBotMessaging, formatDiagnosis } from "./botdoctor.ts";
 import { cmdAuthLogin, cmdAuthLoginChrome, cmdAuthChrome, cmdAuthFirefox, cmdAuthToken, cmdAuthApp, cmdAuthSave, cmdAuthTokens } from "./auth.ts";
 import { cmdTail, parseSince as parseDuration } from "./tail.ts";
 import { phiDelay, runStream, webClient, type StreamMatch } from "./stream.ts";
-import { relaySubscriber, relayTransport } from "./relay.ts";
+import { relayNotice, relaySubscriber, relayTransport, UPDATE_CLI } from "./relay.ts";
 import { RECONCILE_OFF_MS, appendOutbox, mentionPattern } from "./watchMention.ts";
 import { acquirePushLock, askPushMessage, askPushTag, laneAgent, liveAgents, notifyAgent } from "./askPush.ts";
 import { DEFAULT_DIR, initRelay, initReport, relayHealth } from "./relayInit.ts";
 import { agentCommands } from "./agent.ts";
 import { hubEnv, namedDir, renameNotice } from "./brand.ts";
 import pkgJson from "../package.json" with { type: "json" };
+// The update check and `slack upgrade` (README "Updates"). The file sits at the
+// package root because the native binary starts it there too.
+import { isUpgrade, onStart, packageRoot, upgrade, versionAt } from "../updates.mjs";
 
 import {
   ASK_KEYCAPS,
@@ -4571,7 +4574,11 @@ async function askPushWatch(run: (only?: Set<string>) => Promise<unknown>, since
       for (let attempt = 0; ; attempt++) {
         try {
           await subscribe(undefined, new AbortController().signal, {
-            hello: () => { attempt = 0; },
+            hello: (h) => {
+              attempt = 0;
+              const note = relayNotice(h, { update: UPDATE_CLI });
+              if (note) console.error(`slack ask --watch: ${note}`);
+            },
             bell: (_seq, b) => {
               const key = `${b.channel}:${b.thread_ts ?? b.ts}`;
               const open = uncollectedAsks(sinceMs()) ?? [];
@@ -5975,6 +5982,11 @@ function versionBanner(): string {
 // --- dispatch ---
 
 async function main(): Promise<void> {
+  // At most once a day, a check for a newer slack-hub in the background; at
+  // level auto it also installs it, into a global install the user can write
+  // to. A notice, if any, goes to stderr at exit. `slack upgrade` checks the
+  // registry itself and must not race a background install.
+  if (!isUpgrade(hideBin(process.argv))) onStart({ pkg: "slack-hub", tool: "slack-hub", from: import.meta.url, level: "auto" });
   // Before any output: Bun drops console writes that meet a full pipe (see stdout.ts).
   installSyncConsole();
   loadDotenvFiles();
@@ -6327,7 +6339,8 @@ async function main(): Promise<void> {
       }
       // `sent` reads only the local log — no token, no network. `relay` writes
       // local files (init) or talks to the user's own relay (health): no Slack token.
-      if (!cmd || ["auth", "login", "agent", "sent", "relay", "jobs", "_post-worker"].includes(cmd)) return;
+      // `upgrade` talks to the npm registry only.
+      if (!cmd || ["auth", "login", "agent", "sent", "relay", "jobs", "_post-worker", "upgrade"].includes(cmd)) return;
       try {
         const active = resolveToken((argv as W).workspace);
         const bot = resolveBotToken();
@@ -8869,11 +8882,11 @@ async function main(): Promise<void> {
             ...(argv.workspace !== undefined ? { workspace: argv.workspace } : {}),
           }),
         )
-        .command(["ls", "status"], "Show auth status", () => {}, () => {
+        .command(["ls", "list", "status"], "Show auth status", () => {}, () => {
           const profiles = listProfiles();
           if (profiles.length === 0) { console.log("No workspaces configured. Run: slack auth login"); return; }
           for (const { name, profile, current } of profiles)
-            console.log(`${current ? "* " : "  "}${name}  ${profile.team}  (${profile.user})  ${profile.url ?? ""}`);
+            console.log(`${current ? "* " : "  "}${name}  ${profile.team}${profile.user ? `  (${profile.user})` : ""}  ${profile.url ?? ""}`);
         })
         .command(
           "use <name>",
@@ -8958,6 +8971,7 @@ async function main(): Promise<void> {
           async (argv) => {
             const r = await relayHealth(argv.url ?? process.env.SLACK_RELAY_URL, argv.token ?? process.env.SLACK_RELAY_TOKEN);
             (r.code === 0 ? console.log : console.error)(r.out);
+            if (r.note) console.error(r.note);
             process.exit(r.code);
           },
         )
@@ -9103,6 +9117,7 @@ async function main(): Promise<void> {
         .option("since", { type: "string", describe: "Replay from this long ago (e.g. 30m, 2h), ignoring the saved cursor" })
         .option("interval", { type: "string", default: "45s", describe: "Poll interval (e.g. 30s, 2m)" })
         .option("thread-window", { type: "string", default: "3d", describe: "Watch replies in threads whose parent is at most this old" })
+        .option("threads-file", { type: "string", describe: "Poll registered threads at any age; reload a file of CHANNEL_ID:THREAD_TS lines on each poll" })
         .option("thread-scan", { type: "string", default: "3m", describe: "Polling: re-read each channel's whole --thread-window this often (cycles in between read only what is new)" })
         .option("calls-per-min", { type: "number", default: 40, describe: "Polling: pace conversations.history/replies to this many calls per minute (0 = unpaced)" })
         .option("state", { type: "string", describe: "Cursor file (default: one per identity+grep+channels under $XDG_STATE_HOME/slack-hub/stream/)" })
@@ -9243,6 +9258,7 @@ async function main(): Promise<void> {
           ...(sinceSec !== undefined ? { sinceSec } : {}),
           intervalMs,
           threadWindowSec: windowSec,
+          ...(argv["threads-file"] !== undefined ? { threadsFile: argv["threads-file"] } : {}),
           threadScanSec,
           callsPerMin: argv["calls-per-min"],
           ...(relay ? {} : { pollReason }),
@@ -9284,6 +9300,22 @@ async function main(): Promise<void> {
           ...(cookie !== undefined ? { cookie } : {}),
           ...(argv.rtm === false ? { noRtm: true } : {}),
         }, signal.signal);
+      },
+    )
+    .command(
+      "upgrade",
+      "Update slack-hub with the package manager that installed it",
+      (y) => y
+        .option("check", { type: "boolean", default: false, describe: "Report only; install nothing" })
+        .option("to", { type: "string", describe: "A version or dist-tag to install, e.g. 1.2.3" }),
+      async (argv) => {
+        // An option given twice is an array: the last one counts.
+        const last = <T>(v: T | T[]): T | undefined => (Array.isArray(v) ? v.at(-1) : v);
+        const to = last(argv.to);
+        const args = [...(last(argv.check) === true ? ["--check"] : []), ...(to === undefined ? [] : ["--to", to])];
+        const root = packageRoot(import.meta.url, "slack-hub");
+        const current = (root ? versionAt(root) : null) ?? pkgJson.version;
+        process.exit(await upgrade({ pkg: "slack-hub", tool: "slack-hub", current, root, args }));
       },
     )
     .command("login", false as unknown as string, (y2) => y2

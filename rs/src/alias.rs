@@ -297,7 +297,7 @@ fn read_tsv(path: &str) -> Result<String, Fail> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(scope::fs_error(&e, "open", path)),
-        Err(e) if cfg!(unix) && e.raw_os_error() == Some(21) => return Err(Fail::Error("EISDIR: illegal operation on a directory, read".into())),
+        Err(e) if settings::is_dir_read(&e, path) => return Err(Fail::Error("EISDIR: illegal operation on a directory, read".into())),
         Err(_) => return Err(Fail::HandBack),
     };
     String::from_utf8(bytes).map_err(|_| Fail::HandBack)

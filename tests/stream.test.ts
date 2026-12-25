@@ -9,7 +9,7 @@ import {
   _internals, acquireLock, humanLine, loadState, matchText, permalink, phiDelay, runStream, webClient,
   type ChannelRef, type Page, type StreamClient, type StreamOpts, type StreamMatch, type StreamState,
 } from "../ts/stream.ts";
-import { RelayAuthError, type Doorbell, type RelayHandlers, type Subscribe } from "../ts/relay.ts";
+import { RelayAuthError, VERSION, type Doorbell, type RelayHandlers, type Subscribe } from "../ts/relay.ts";
 import { RateLimitError, type Json } from "../ts/slack.ts";
 import { startMock, type MockHandle } from "./mock.ts";
 import { appendOutbox, mentionEventId, mentionPattern } from "../ts/watchMention.ts";
@@ -862,6 +862,8 @@ class FakeRelay {
   gap = false;
   latest = 0;
   epoch = "e1";
+  /** What the hello says about the relay (an old relay says nothing). */
+  about: { version?: string; protocol?: number } = {};
   subscribe: Subscribe = (after, signal, on) => {
     this.afters.push(after?.seq);
     const e = this.fail.shift();
@@ -872,7 +874,7 @@ class FakeRelay {
     const reset = after !== undefined && (after.seq > this.latest || (after.epoch !== undefined && after.epoch !== this.epoch));
     // A retention gap still replays whatever survives after the cursor.
     const from = reset ? 0 : (after?.seq ?? this.latest);
-    on.hello({ seq: from, gap: this.gap || reset, retention_sec: 3600, epoch: this.epoch });
+    on.hello({ seq: from, gap: this.gap || reset, retention_sec: 3600, epoch: this.epoch, ...this.about });
     // Like the Worker: replay what is kept after the resume point.
     for (const [seq, bell] of this.log) if (seq > from) on.bell(seq, bell);
     return new Promise((res) => {
@@ -1319,6 +1321,25 @@ describe("runStream — relay", () => {
     expect(r.afters).toEqual([0, 3]);
     expect(historyCalls(s)).toBeGreaterThan(polls); // caught up long before reconcileMs
     expect(err.filter((l) => l.includes("relay unavailable (stream closed)"))).toHaveLength(1);
+  });
+
+  test("a relay's version: a notice once per connection when its protocol differs; none when it matches or is not reported", async () => {
+    for (const [about, notices] of [
+      [{}, []],
+      [{ version: "0.0.1", protocol: 1 }, []],
+      [{ version: "99.0.0", protocol: 2 }, Array(2).fill(`slack stream: the relay (slack-hub 99.0.0) speaks relay protocol 2, this slack-hub ${VERSION} speaks 1 — update this one: slack upgrade`)],
+    ] as const) {
+      err = [];
+      const s = new FakeSlack();
+      const r = new FakeRelay();
+      r.about = about;
+      const ac = new AbortController();
+      stepper({ 2: () => r.end(), 6: () => ac.abort() }, ac);
+      expect(await runStream(s, relayOpts(r, ac))).toBe(0);
+      expect(r.afters).toHaveLength(2); // two connections
+      expect(err.filter((l) => l.includes("relay protocol"))).toEqual(notices);
+      expect(err.some((l) => l.includes("relay connected"))).toBe(true);
+    }
   });
 
   test("a rejected token disables the relay for the run; polling carries on", async () => {
@@ -2053,6 +2074,59 @@ describe("runStream — polling fallback", () => {
     // Channel: read every cycle (a post must not wait a period), but only from the cursor.
     expect(dev).toHaveLength(6);
     expect(dev.slice(1).every((o) => Number(o) > T0 - 60)).toBe(true);
+  });
+
+  test("reloads tracked threads and reads replies while DM history is idle", async () => {
+    const s = new FakeSlack();
+    const channel = "D00000001";
+    const root = ts(-90 * 86400);
+    const threadsFile = join(dir, "threads.txt");
+    s.channels = [{ id: channel, name: channel, isIm: true, user: "U00000001" }];
+    s.post(channel, { ts: root, thread_ts: root, user: SELF, text: "old tracking thread" });
+    writeFileSync(threadsFile, "");
+    const ac = new AbortController();
+    let cycles = 0;
+    onSleep = () => {
+      if (++cycles === 1) {
+        writeFileSync(threadsFile, `${channel}:${root}\n`);
+        s.post(channel, { ts: ts(20), thread_ts: root, user: "U00000002", text: "@mybot tracked broadcast", subtype: "thread_broadcast" });
+      }
+      if (cycles === 5) ac.abort();
+    };
+    await runStream(s, opts({ once: false, signal: ac.signal, threadScanSec: 120, threadsFile }));
+    expect(s.calls.filter((c) => c === `history ${channel}`)).toHaveLength(2);
+    expect(s.repliesFrom).toEqual([ts(0), ts(25), ts(55), ts(85)].map((cursor) => `${root}>${cursor}`));
+    expect(emitted().map((m) => m.text)).toEqual(["@mybot tracked broadcast"]);
+  });
+
+  test("an unreadable registry or malformed line fails before scanning", async () => {
+    const s = new FakeSlack();
+    const threadsFile = join(dir, "threads.txt");
+    expect(await runStream(s, opts({ threadsFile }))).toBe(3);
+    expect(err.at(-1)).toContain("--threads-file: cannot read");
+    writeFileSync(threadsFile, "# tracked threads\nD00000001:invalid\n");
+    expect(await runStream(s, opts({ threadsFile }))).toBe(3);
+    expect(err.at(-1)).toContain("threads.txt:2: expected CHANNEL_ID:THREAD_TS");
+    expect(s.calls).toEqual([]);
+  });
+
+  test("a deleted tracked thread leaves other registered threads readable", async () => {
+    const s = new FakeSlack();
+    const channel = "C00000001";
+    const deleted = ts(-90 * 86400);
+    const live = ts(-80 * 86400);
+    const threadsFile = join(dir, "threads.txt");
+    writeFileSync(threadsFile, `${channel}:${deleted}\n${channel}:${live}\n`);
+    const replies = s.replies.bind(s);
+    s.replies = async (id, root, oldest, cursor) => {
+      if (root === deleted) throw new Error("thread_not_found");
+      return replies(id, root, oldest, cursor);
+    };
+    s.post(channel, { ts: live, thread_ts: live, user: SELF, text: "tracking thread" });
+    s.post(channel, { ts: ts(-20), thread_ts: live, user: "U00000002", text: "untagged reply" });
+    expect(await runStream(s, opts({ threadsFile, sinceSec: 60, repliesTo: new Set([SELF]) }))).toBe(0);
+    expect(err.at(-1)).toContain(`cannot read tracked thread ${channel}:${deleted}`);
+    expect(emitted().map((m) => [m.text, m.match])).toEqual([["untagged reply", "replies-to"]]);
   });
 
   test("a DM that wakes up is read every cycle again", async () => {

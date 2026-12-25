@@ -6,6 +6,7 @@
 
 use crate::config::{Config, HandBack};
 use crate::middleware::Ready;
+#[cfg(unix)]
 use crate::profiles_write as pw;
 use crate::yargs::Argv;
 use crate::{js, js_fallback, out};
@@ -278,7 +279,7 @@ fn cmd_init(_: &Config, _: InitOpts) -> Result<i32, HandBack> {
 fn cmd_init(cfg: &Config, o: InitOpts) -> Result<i32, HandBack> {
     cfg.check_workspace(o.workspace.as_deref())?;
     let cwd = cfg.cwd.to_str().ok_or(HandBack)?.to_string();
-    let root = pw::resolve(&cfg.cwd, &o.dir);
+    let root = pw::resolve(&cfg.cwd, &o.dir).ok_or(HandBack)?;
     let name = match o.name {
         Some(n) => n,
         None => worker_name_from(&root),
@@ -419,13 +420,17 @@ fn cmd_health(cfg: &Config, o: HealthOpts) -> Result<i32, HandBack> {
         return Err(HandBack);
     }
     let text = js::stringify_pretty(&json);
-    if js::get(Some(&json), "ok") == Some(&Value::Bool(true)) {
+    let ok = js::get(Some(&json), "ok") == Some(&Value::Bool(true));
+    if ok {
         out::out(&text);
-        Ok(0)
     } else {
         out::err(&text);
-        Ok(1)
     }
+    // The relay's version against this CLI's (sdk/client.ts relayNotice).
+    if let Some(note) = json.is_object().then(|| crate::relay::notice(&json, true)).flatten() {
+        out::err(&format!("slack relay health: {note}"));
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 #[cfg(test)]

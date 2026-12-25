@@ -12,18 +12,19 @@
 import { describe, test, expect } from "../harness.ts";
 import { createServer, type Socket } from "node:net";
 import {
-  AUTH, ENABLED, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL,
+  backOnWindows, caseTest, modeIs, WIN, AUTH, ENABLED, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL,
   all, exits, handedBack, has, parity, run, same,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
+import { VERSION } from "../../sdk/version.ts";
 
 const PROFILES_JSON = ".config/slack-cli/profiles.json";
 const noToken = { SLACK_TOKEN: null };
 const saved = (name: string) => (o: Outcome) => {
   expect(o.stdout).toContain(`Saved workspace "${name}" to profiles.json`);
-  expect(o.modes[PROFILES_JSON]).toBe("600");
+  modeIs(PROFILES_JSON, "600")(o);
 };
-const wrote = (path: string, mode = "600") => (o: Outcome) => expect(o.modes[path]).toBe(mode);
+const wrote = (path: string, mode = "600") => modeIs(path, mode);
 /** auth.test answering for the team "Acme Corp — 東京!". */
 const TEAM: InlineFixtures = { "auth.test": { ok: true, team_id: "T00000003", user_id: "U00000003", user: "carol", team: "Acme Corp — 東京!", url: "https://acme-tokyo.slack.com/" } };
 // A profiles.json the TypeScript wrote by hand: JSON.stringify shapes it anew.
@@ -80,6 +81,12 @@ const READS: Case[] = [
   { name: "auth ls: the local lockfile marks the current one", args: ["auth", "ls"], files: { ...PROFILES_FILE, "work/.slack-cli/workspace": "other" }, check: has("stdout", "* other") },
   { name: "auth status: the global lockfile", args: ["auth", "status"], files: { ...PROFILES_FILE, ".slack-cli/workspace": " acme-bot \n" } },
   { name: "auth ls: fields of any type, names in JavaScript's order", args: ["auth", "ls"], files: { [PROFILES_JSON]: RAW_PROFILES } },
+  { name: "auth list: an alias of ls", args: ["auth", "list"], files: PROFILES_FILE, check: all(exits(0), has("stdout", "  other  Other  (alice)  https://other.slack.com/")) },
+  {
+    name: "auth ls: no user name, no empty parentheses", args: ["auth", "ls"],
+    files: { [PROFILES_JSON]: JSON.stringify({ profiles: { acme: { token: "xoxp-a", team: "Acme", user: "", url: "https://acme.slack.com/" } } }) },
+    check: has("stdout", "  acme  Acme  https://acme.slack.com/"),
+  },
 ];
 
 // ─────────────────────────────── saving a token ───────────────────────────────
@@ -240,21 +247,44 @@ const RELAY: Case[] = [
     name: "relay health: numbers and key order as JSON.stringify writes them", args: ["relay", "health", "--url", "{mock}", "--token", "t"],
     fixtures: { health: { __raw: String.raw`{"ok":true,"n":1.0,"big":12345678901234567890,"2":"b","1":"a","s":"é\/","e":1E-7,"o":{"ok":false}}` } }, check: exits(0),
   },
+  // The relay's version against this one's (sdk/client.ts relayNotice), on
+  // stderr; the cases above are relays that report none.
+  { name: "relay health: this relay's version", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { ok: true, version: VERSION, protocol: 1 } }, check: all(exits(0), has("stdout", `"version": "${VERSION}"`), (o) => expect(o.stderr).toBe("")) },
+  { name: "relay health: an older relay", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { ok: true, version: "0.0.1", protocol: 1 } }, check: all(exits(0), has("stderr", `slack relay health: the relay runs slack-hub 0.0.1, older than this one (${VERSION}) — update the relay: install slack-hub@latest in the app that mounts it, then redeploy\n`)) },
+  { name: "relay health: an older relay that is not ok", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { ok: false, version: "0.0.1-rc.1" } }, check: all(exits(1), has("stderr", "older than this one")) },
+  { name: "relay health: another relay protocol", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { ok: true, version: "999.0.0", protocol: 2 } }, check: has("stderr", "the relay (slack-hub 999.0.0) speaks relay protocol 2") },
+  { name: "relay health: what does not read as a version or a protocol", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { ok: true, version: "\u001b[2J1.0", protocol: "2" } }, check: (o) => expect(o.stderr).toBe("") },
+  { name: "relay health: protocols that are not one", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { __raw: `{"ok":true,"version":"1.0.0-a..b","protocol":2.5}` } } },
+  { name: "relay health: an old relay", args: ["relay", "health", "--url", "{mock}", "--token", "t"], fixtures: { health: { ok: true, latest: 3 } }, check: has("stderr", `slack relay health: the relay does not report its version, so it is older than this slack-hub (${VERSION})`) },
 ];
 
 // ─────────────────────────────── tests ───────────────────────────────
 
+/** What Windows leaves to the JavaScript: a browser's files, a token read
+ *  from stdin (none given with --token), and relay init's files. */
+const BROWSER = /^--from-(chrome|firefox|all|desktop)$/;
+const tokenGiven = (args: string[]) =>
+  args.some((a, i) => (a.startsWith("--token=") && a.length > "--token=".length) || (args[i - 1] === "--token" && a !== "" && !a.startsWith("-")));
+function savedOnWindows(c: Case): Case {
+  // Two browsers are refused before either is read.
+  if (c.args.filter((a) => BROWSER.test(a) && a !== "--from-desktop").length > 1) return c;
+  if (c.args.some((a) => BROWSER.test(a))) return backOnWindows(c, "the browsers' files are read by the JavaScript there");
+  if (!tokenGiven(c.args)) return backOnWindows(c, "a token piped in is read by the JavaScript there");
+  return c;
+}
+const relayOnWindows = (c: Case): Case => (c.args[1] === "init" ? backOnWindows(c, "relay init's paths and files are the JavaScript's there") : c);
+
 parity("parity: auth (reading)", READS);
-parity("parity: auth token and login (saving a token)", SAVES);
+parity("parity: auth token and login (saving a token)", SAVES.map(savedOnWindows));
 parity("parity: auth save, use and logout", WRITES);
-parity("parity: relay init and health", RELAY);
+parity("parity: relay init and health", RELAY.map(relayOnWindows));
 
 // ─────────────────────────────── handed back ───────────────────────────────
 
 // Help, usage errors and what yargs answers itself, read by rs/src/yargs.rs
 // (tests/parity/cli.test.ts has the rest).
 const YARGS: Case[] = [
-  ...[["--help"], ["token", "--help"], ["-h"], ["use"], ["use", "a", "b"], ["logout"], ["save"], ["ls", "x"], ["env", "--json"], ["tokens", "-w"]]
+  ...[["--help"], ["token", "--help"], ["-h"], ["use"], ["use", "a", "b"], ["logout"], ["save"], ["ls", "x"], ["list", "x"], ["list", "--help"], ["env", "--json"], ["tokens", "-w"]]
     .map((args) => ({ name: `auth ${args.join(" ")}`, args: ["auth", ...args] })),
   ...[[], ["--help"], ["init", "--help"], ["init", "a", "b"], ["health", "x"], ["health", "--url", ""], ["status"]].map((args) => ({ name: `relay ${args.join(" ")}`, args: ["relay", ...args] })),
 ];
@@ -268,13 +298,15 @@ const HANDED_BACK: Route[] = [
   // Names a JavaScript object answers to without having them.
   { name: "auth use toString", args: ["auth", "use", "toString"], files: PROFILES_FILE },
   { name: "auth logout __proto__", args: ["auth", "logout", "__proto__"], files: PROFILES_FILE },
-  { name: "auth token --token --name __proto__", args: ["auth", "token", "--token", "xoxp-x", "--name", "__proto__"], fixtures: AUTH, requests: "some" },
+  // After auth.test; on Windows, where the binary leaves saving a token to
+  // the JavaScript, before it.
+  { name: "auth token --token --name __proto__", args: ["auth", "token", "--token", "xoxp-x", "--name", "__proto__"], fixtures: AUTH, ...(WIN ? {} : { requests: "some" as const }) },
   // A token bun's fetch would send otherwise, or not at all.
   { name: "auth token --token with a space", args: ["auth", "token", "--token", "xoxp-a b"] },
   { name: "login --token with non-ASCII", args: ["login", "--token", "xoxp-ü"] },
   // Answers the TypeScript reports in its runtime's words. (No answer, or one
   // that is not JSON, is in its own words now: see SAVES.)
-  { name: "auth token --token: a team that is not a string", args: ["auth", "token", "--token", "xoxp-x"], fixtures: { "auth.test": { ok: true, team: 5 } }, requests: "some" },
+  { name: "auth token --token: a team that is not a string", args: ["auth", "token", "--token", "xoxp-x"], fixtures: { "auth.test": { ok: true, team: 5 } }, ...(WIN ? {} : { requests: "some" as const }) },
   { name: "auth save --envfile: a directory", args: ["auth", "save", "--envfile", "dir"], files: { ...SELECTED_ALICE, "work/dir/": "" } },
   { name: "auth save --envfile \"\"", args: ["auth", "save", "--envfile", ""], files: SELECTED_ALICE },
   { name: "auth: no-native override", args: ["auth", "token"], env: { SLACK_HUB_NO_NATIVE: "1" } },
@@ -309,7 +341,7 @@ const AFTER_STDIN: Case[] = [
 
 describe.skipIf(!ENABLED || SELF)("parity: a hand-back after reading stdin gives the JavaScript the same stdin", () => {
   for (const c of AFTER_STDIN) {
-    test(c.name, { timeout: 60_000 }, async () => {
+    caseTest(c, 60_000, async () => {
       const tsOut = await run(TS_IMPL, c);
       const rsOut = await run(RS_IMPL, c, { SLACK_HUB_PACKAGE_ROOT: ROOT, RUSTIFY_HANDBACK_TRACE: "1" });
       expect(rsOut.stderr).toBe(`rustify: handed back to the JavaScript\n${tsOut.stderr}`);
