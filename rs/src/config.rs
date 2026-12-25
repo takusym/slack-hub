@@ -214,7 +214,7 @@ impl Config {
         let mut env = Env { vars: start_env.vars.clone() };
         // ts/cli.ts loadDotenvFiles: the global files, then the project's; the
         // first value of a key wins, and the process's own value beats them all.
-        let global = [homedir.join(".slack-cli").join(".env.local"), homedir.join(".config/slack-cli").join(".env")];
+        let global = [homedir.join(".slack-cli").join(".env.local"), homedir.join(".config").join("slack-cli").join(".env")];
         let dotenvs = [global[0].clone(), global[1].clone(), cwd.join(".slack-cli").join(".env.local"), cwd.join(".env.local"), cwd.join(".env")];
         let mut dotenv_source = Vec::new();
         let mut global_dotenv_values = Vec::new();
@@ -236,6 +236,11 @@ impl Config {
             }
         }
         if NET_VARS.iter().any(|k| env.get(k).is_some()) {
+            return Err(HandBack);
+        }
+        // Where ICU takes its time zone data from (bun's own ICU and Apple's
+        // alike), in place of the data rs/src/tz.rs was compared with.
+        if env.get("ICU_TIMEZONE_FILES_DIR").is_some() {
             return Err(HandBack);
         }
         let mut cfg = Config {
@@ -310,7 +315,7 @@ impl Config {
 
     /// ts/cli.ts GLOBAL_DOTENVS.
     pub fn global_dotenvs(&self) -> [String; 2] {
-        [path_text(&self.homedir.join(".slack-cli").join(".env.local")), path_text(&self.homedir.join(".config/slack-cli").join(".env"))]
+        [path_text(&self.homedir.join(".slack-cli").join(".env.local")), path_text(&self.homedir.join(".config").join("slack-cli").join(".env"))]
     }
 
     /// `process.env.HOME || homedir()`.

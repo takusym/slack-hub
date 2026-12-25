@@ -63,22 +63,15 @@ pub fn is_usable_tz(name: &str) -> bool {
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-/// Zones whose rules in jiff's tz database are not those of bun's ICU, on
-/// Linux or on macOS (the `cargo test` below finds them): their clock is left
-/// to the JavaScript on every platform. Morocco's are the tz databases' guess
-/// at its Ramadan changes, and they guess unlike: in October 2026 jiff and
-/// Apple's ICU (on the Mac the macOS tables were recorded on) say +00, bun's
-/// own ICU +01; and Apple's ICU is the one of whichever macOS bun runs on.
-pub const DISAGREE: [&str; 2] = ["Africa/Casablanca", "Africa/El_Aaiun"];
-
 /// `new Intl.DateTimeFormat("en-GB", { timeZone, hour12: false, weekday:
 /// "short", year: "numeric", month: "2-digit", day: "2-digit", hour:
 /// "2-digit", minute: "2-digit" })`: its `format(now)` and the hour of its
 /// `formatToParts`. `Ok(None)` where the TypeScript throws.
 pub fn en_gb(name: &str, now_ms: i64) -> Result<Option<(String, u8)>, HandBack> {
     let Some(tz) = zone(name) else { return Ok(None) };
+    // Where bun's zone data reads the moment otherwise (crate::tz::vouch).
     // Once a write has gone out nothing can be handed back: jiff's answer then.
-    if tz.iana_name().is_some_and(|n| DISAGREE.contains(&n)) && !crate::out::wrote() {
+    if utc_offset(name).is_none() && crate::tz::vouch_zone(name, &tz, now_ms).is_err() && !crate::out::wrote() {
         return Err(HandBack);
     }
     Ok(en_gb_in(tz, now_ms))
@@ -134,24 +127,30 @@ mod tests {
     use super::*;
     use crate::{quiet_zones as linux, quiet_zones_macos as macos};
 
-    /// Each platform's names and its clock at SAMPLES.
-    type Platform = (&'static [(&'static str, &'static str)], &'static [i64], &'static [(&'static str, [&'static str; 4])]);
+    /// Each platform's names, its clock at SAMPLES, and the stretches its
+    /// bun reads otherwise than jiff.
+    type Platform = (&'static [(&'static str, &'static str)], &'static [i64], &'static [(&'static str, [&'static str; 4])], &'static [(&'static str, &'static str, &'static str)]);
     fn platforms() -> [Platform; 2] {
-        [(&linux::ZONES, &linux::SAMPLES, &linux::STAMPS), (&macos::ZONES, &macos::SAMPLES, &macos::STAMPS)]
+        [
+            (&linux::ZONES, &linux::SAMPLES, &linux::STAMPS, crate::tz::READ_DIFFERENTLY_ICU),
+            (&macos::ZONES, &macos::SAMPLES, &macos::STAMPS, crate::tz::READ_DIFFERENTLY_MACOS),
+        ]
     }
 
     #[test]
     fn every_zone_prints_as_bun_does() {
         let mut differ: Vec<&str> = Vec::new();
-        for (zones, samples, stamps) in platforms() {
+        for (zones, samples, stamps, listed) in platforms() {
             assert!(zones.windows(2).all(|w| w[0].0 < w[1].0));
             for (key, canon) in zones {
                 assert!(TimeZone::get(canon).is_ok(), "jiff has no {canon} (for {key})");
             }
             for (name, stamps) in stamps {
+                let tz = zone_in(zones, name).unwrap();
+                let canon = tz.iana_name().unwrap_or(name).to_string();
                 for (t, want) in samples.iter().zip(stamps) {
-                    let got = en_gb_in(zone_in(zones, name).unwrap(), *t).map(|s| s.0);
-                    if got.as_deref() != Some(want) {
+                    let got = en_gb_in(tz.clone(), *t).map(|s| s.0);
+                    if got.as_deref() != Some(want) && !crate::tz::listed_in(listed, &canon, *t) && !crate::tz::listed_in(listed, name, *t) {
                         differ.push(name);
                     }
                 }
@@ -159,11 +158,17 @@ mod tests {
         }
         differ.sort_unstable();
         differ.dedup();
-        assert_eq!(differ, DISAGREE, "the zones where jiff's rules are not bun's");
+        assert_eq!(differ, Vec::<&str>::new(), "zones where jiff's rules are not bun's, outside the stretches tz::READ_DIFFERENTLY lists");
         // On the Mac the tables come from, Apple's ICU and jiff agree on Morocco.
         let oct = 1_792_891_800_000; // 2026-10-25T01:30Z
         assert_eq!(en_gb_in(zone_in(&macos::ZONES, "Africa/Casablanca").unwrap(), oct).map(|s| s.0).as_deref(), Some("Sun, 25/10/2026, 01:30"));
-        assert_eq!(en_gb("africa/casablanca", 0), Err(HandBack));
+        // bun's own ICU reads Morocco an hour ahead from September 2026 on.
+        if !cfg!(target_os = "macos") {
+            assert_eq!(en_gb("africa/casablanca", oct), Err(HandBack));
+            assert!(en_gb("africa/casablanca", 1_768_478_400_000).is_ok());
+            assert_eq!(en_gb("America/Vancouver", 1_798_000_000_000), Err(HandBack));
+            assert!(en_gb("+09:00", 1_798_000_000_000).is_ok());
+        }
     }
 
     #[test]

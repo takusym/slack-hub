@@ -79,19 +79,33 @@ jobs:
       # are now published as packed here, so they run before packing instead.
       js-build: bun install --frozen-lockfile && bun run scan-pii:all && bun run typecheck && bun run build
       # Every parity suite (tests/parity.test.ts and tests/parity/, one file
-      # per command group) against the binary just built, on Linux and on
-      # macOS (Apple's ICU names zones its own way, and auth reads the
-      # Keychain there): a release is cut only when both pass.
-      parity: bun install --frozen-lockfile && bun test tests/parity.test.ts tests/parity/ --timeout 90000
-      parity-platforms: '["linux-x64", "darwin-arm64"]'
-      # Close to 3,000 cases, two runs each: some 18 minutes on a developer
-      # machine, more on a hosted runner.
-      parity-timeout-minutes: 60
+      # per command group) against the binary just built, on Linux, macOS
+      # (Apple's ICU names zones its own way, and auth reads the Keychain
+      # there) and Windows (its own paths, zones and processes): a release is
+      # cut only when all three pass.
+      # The suites also run without TZ in the runner's own zone, put into
+      # each of these in turn (tests/parity/system-zone.test.ts): on Linux
+      # and macOS by linking /etc/localtime (`none`: removed, Linux only),
+      # on Windows with tzutil. bun reads the machine's zone there, and the
+      # binary must name it and read its clock as bun does.
+      parity: >-
+        bun install --frozen-lockfile &&
+        SLACK_HUB_PARITY_SYSTEM_ZONES="none Asia/Tokyo America/New_York Europe/London Asia/Kolkata Australia/Lord_Howe America/St_Johns Pacific/Pago_Pago Etc/GMT-14"
+        SLACK_HUB_PARITY_WINDOWS_ZONES="Tokyo Standard Time;Pacific Standard Time;India Standard Time;Lord Howe Standard Time;Newfoundland Standard Time;UTC-11;Line Islands Standard Time;GMT Standard Time;Eastern Standard Time_dstoff"
+        bun test tests/parity.test.ts tests/parity/ --timeout 90000
+      parity-platforms: '["linux-x64", "darwin-arm64", "win32-x64"]'
+      # Close to 3,000 cases, two runs each, and the zone runs: some 18
+      # minutes on a developer machine, more on a hosted runner.
+      parity-timeout-minutes: 75
       smoke: slack --version
       smoke-extra: |
         [native] slack --version => (rust, release)
-        slack --help => slack <command>
+        [native] slack --help => slack <command>
         slack-hub watch --help => slack watch <target>
+        [native] slack search --help => slack search <query>
+        [native] slack news --help => slack news
+        [native] slack auth ls => No workspaces configured
+        [native] slack sent => No sent messages match
 
   release:
     needs: [plan, build]

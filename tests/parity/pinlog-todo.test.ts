@@ -10,11 +10,11 @@
 // attribution (SLACK_HUB_ATTRIBUTION=off); the ones about them keep them. The
 // HEAD's JST footer carries the minute of the run: the runner reads it as
 // `<now> JST` (jstNow) in the preview, the request bodies and the sent log.
-import { describe, test, expect } from "../harness.ts";
+import { describe, expect } from "../harness.ts";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  ENABLED, ROOT, RS_IMPL, SELF, TS_IMPL, all, dump, exits, handedBack, has, page, run, same,
+  caseTest, ENABLED, ROOT, RS_IMPL, SELF, TS_IMPL, all, dump, exits, handedBack, has, page, run, same,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
 
@@ -26,7 +26,7 @@ const quiet = (c: Case): Case => ({ ...c, env: { ...QUIET, ...c.env } });
 function nativeParity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -50,7 +50,7 @@ async function codeFor(c: Case): Promise<string> {
 function confirmed(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 90_000 }, async () => {
+      caseTest(c, 90_000, async () => {
         const code = await codeFor(c);
         const cc = { ...c, args: [...c.args, `--code=${code}`] };
         const tsOut = await run(TS_IMPL, cc);
@@ -105,6 +105,11 @@ const ON = (text: string, extra: InlineFixtures = {}): InlineFixtures => ({ ...B
 const BOT_FX: InlineFixtures = { ...BASE, "auth.test": { __byAuth: { [`Bearer ${BOT}`]: BOT_AUTH, "*": AUTH } } };
 const NO_BOARDS: InlineFixtures = { ...BASE, "conversations.history": msgs([{ ts: "1700000300.000300", user: "U00000002", text: "chatter" }]) };
 const LONG = "x".repeat(40_001);
+/** A command line Windows does not start: past its 32,767 characters. */
+/** A pid that is always running and never ours: 1 (init) on Linux and
+ *  macOS, 4 (the System process) on Windows, where 1 is no process at all. */
+const LIVE = process.platform === "win32" ? 4 : 1;
+const TOO_LONG_FOR_WINDOWS = { win32: "a command line past the 32,767 characters Windows takes" };
 const ACME = { ".config/slack-cli/profiles.json": JSON.stringify({ profiles: { acme: { token: "xoxp-acme", team: "Acme", teamId: "T00000001", url: "https://acme.slack.com/", user: "me" } } }) };
 
 // ─────────────────────────────── pinlog new ───────────────────────────────
@@ -141,8 +146,8 @@ const NEW: Case[] = [
   { name: "new: a glued URL in the reason", args: ["pinlog", "new", CH, "ok", "see:https://x.example"], fixtures: BASE, check: all(exits(1), noRequests) },
   { name: "new: a glued URL, allowed", args: ["pinlog", "new", CH, "see:https://x.example", "--allow-url-adjacent"], fixtures: NO_BOARDS, check: has("stderr", "⚠ Warning: Ambiguous URL boundary") },
   { name: "new: a trailing dot is only warned about", args: ["pinlog", "new", CH, "see https://x.example."], fixtures: NO_BOARDS, check: has("stderr", "⚠ URL ends in punctuation") },
-  { name: "new: a state too long", args: ["pinlog", "new", CH, LONG], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the HEAD (state + footer) is 40050 characters")) },
-  { name: "new: a reason too long", args: ["pinlog", "new", CH, "s", LONG], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the reason is 40001 characters; Slack truncates past 40000."), noRequests) },
+  { name: "new: a state too long", skip: TOO_LONG_FOR_WINDOWS, args: ["pinlog", "new", CH, LONG], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the HEAD (state + footer) is 40050 characters")) },
+  { name: "new: a reason too long", skip: TOO_LONG_FOR_WINDOWS, args: ["pinlog", "new", CH, "s", LONG], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the reason is 40001 characters; Slack truncates past 40000."), noRequests) },
   { name: "new: an unknown channel", args: ["pinlog", "new", "#nope", "s"], fixtures: BASE, check: all(exits(1), has("stderr", "channel not found: #nope")) },
   { name: "new: channel_not_found, friendly", args: ["pinlog", "new", "#gtm", "s"], fixtures: { ...BASE, "conversations.list": { ok: false, error: "channel_not_found" } }, check: has("stderr", "Error: channel not found — check the target.") },
   { name: "new: history refused", args: ["pinlog", "new", CH, "s"], fixtures: { ...BASE, "conversations.history": { ok: false, error: "missing_scope" } }, check: all(exits(1), has("stderr", "Error: token lacks the the required scope (needed for conversations.history?channel=C00000001&limit=200)")) },
@@ -191,17 +196,17 @@ const SET: Case[] = [
   { name: "set: --file", args: ["pinlog", "set", ID, "--file", "b.md", "r"], files: { "work/b.md": "from the file\n" }, fixtures: BASE, check: has("stdout", "  from the file\n") },
   { name: "set: --file and two positionals", args: ["pinlog", "set", ID, "a", "b", "--file", "b.md"], fixtures: BASE, check: all(exits(2), has("stderr", "after <board>")) },
   { name: "set: --file without a reason", args: ["pinlog", "set", ID, "--file", "b.md"], files: { "work/b.md": "x" }, fixtures: BASE, check: exits(2) },
-  { name: "set: a log line too long", args: ["pinlog", "set", ID, "s", LONG], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the log line is 40001 characters"), noRequests) },
-  { name: "set: a new HEAD too long", args: ["pinlog", "set", ID, LONG, "r"], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the new HEAD (state + footer) is 40050 characters")) },
+  { name: "set: a log line too long", skip: TOO_LONG_FOR_WINDOWS, args: ["pinlog", "set", ID, "s", LONG], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the log line is 40001 characters"), noRequests) },
+  { name: "set: a new HEAD too long", skip: TOO_LONG_FOR_WINDOWS, args: ["pinlog", "set", ID, LONG, "r"], fixtures: BASE, check: all(exits(2), has("stderr", "Error: the new HEAD (state + footer) is 40050 characters")) },
   { name: "set: no message there", args: ["pinlog", "set", `${CH}:1700000999.000100`, "s", "r"], fixtures: BASE, check: all(exits(1), has("stderr", "Error: no message at ts=1700000999.000100 in C00000001.\n")) },
   { name: "set: replies refused", args: ["pinlog", "set", ID, "s", "r"], fixtures: { ...BASE, "conversations.replies": { ok: false, error: "missing_scope" } }, check: all(exits(1), has("stderr", "Error: token lacks the the required scope (needed for conversations.replies?channel=C00000001&ts=1700000000.000100&limit=1)")) },
   { name: "set: a glued URL in the state", args: ["pinlog", "set", ID, "x:https://a.example", "r"], fixtures: BASE, check: all(exits(1), noRequests) },
-  { name: "set: the lock is held", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "pid=1 since=2026-01-01T00:00:00.000Z nonce=abc123\n" }, fixtures: BASE, check: all(exits(1), has("stderr", "Error: another update of C00000001:1700000000.000100 is running (pid=1 since=2026-01-01T00:00:00.000Z). Re-run when it has finished"), notCalled("conversations.replies")) },
+  { name: "set: the lock is held", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: `pid=${LIVE} since=2026-01-01T00:00:00.000Z nonce=abc123\n` }, fixtures: BASE, check: all(exits(1), has("stderr", `Error: another update of C00000001:1700000000.000100 is running (pid=${LIVE} since=2026-01-01T00:00:00.000Z). Re-run when it has finished`), notCalled("conversations.replies")) },
   { name: "set: a dead holder's lock is broken", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "pid=999999999 since=x nonce=y\n" }, fixtures: BASE, check: all(exits(1), has("stdout", "--- Updating pinlog"), (o) => expect(o.files[LOCK]).toBeUndefined()) },
   { name: "set: an unreadable young lock", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "garbage\n" }, fixtures: BASE, check: all(exits(1), has("stderr", "is running (garbage)")) },
   { name: "set: an empty young lock", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "  \n" }, fixtures: BASE, check: has("stderr", "is running (another process)") },
   { name: "set: an unreadable old lock is broken", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "garbage\n" }, ages: { [LOCK]: 200_000 }, fixtures: BASE, check: has("stdout", "--- Updating pinlog") },
-  { name: "set: a breaker's mutex is in the way", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "pid=999999999 since=x\n", [`${LOCK}.break`]: "pid=1 nonce=z\n" }, fixtures: BASE, check: all(exits(1), has("stderr", "is running (another process)")) },
+  { name: "set: a breaker's mutex is in the way", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "pid=999999999 since=x\n", [`${LOCK}.break`]: `pid=${LIVE} nonce=z\n` }, fixtures: BASE, check: all(exits(1), has("stderr", "is running (another process)")) },
   { name: "set: a dead breaker's mutex is cleared", args: ["pinlog", "set", ID, "s", "r"], files: { [LOCK]: "pid=999999999 since=x\n", [`${LOCK}.break`]: "pid=999999998 nonce=z\n" }, fixtures: BASE, check: exits(1) },
   { name: "set: --as-bot", args: ["pinlog", "set", ID, "s", "r", "--as-bot"], env: { SLACK_BOT_TOKEN: BOT }, fixtures: BOT_FX, check: has("stdout", "[as bot]") },
 ];

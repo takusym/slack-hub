@@ -41,19 +41,28 @@ jobs:
       # command group) run both against a mock Slack and compare everything
       # they print, send and leave behind. They run against the binary just
       # built ($RUSTIFY_BIN_DIR/slack) and have to pass.
-      parity: bun install --frozen-lockfile && bun test tests/parity.test.ts tests/parity/ --timeout 90000
+      # The suites also run without TZ in the runner's own zone, put into
+      # each of these in turn (tests/parity/system-zone.test.ts): on Linux
+      # and macOS by linking /etc/localtime (`none`: removed, Linux only),
+      # on Windows with tzutil. bun reads the machine's zone there, and the
+      # binary must name it and read its clock as bun does.
+      parity: >-
+        bun install --frozen-lockfile &&
+        SLACK_HUB_PARITY_SYSTEM_ZONES="none Asia/Tokyo America/New_York Europe/London Asia/Kolkata Australia/Lord_Howe America/St_Johns Pacific/Pago_Pago Etc/GMT-14"
+        SLACK_HUB_PARITY_WINDOWS_ZONES="Tokyo Standard Time;Pacific Standard Time;India Standard Time;Lord Howe Standard Time;Newfoundland Standard Time;UTC-11;Line Islands Standard Time;GMT Standard Time;Eastern Standard Time_dstoff"
+        bun test tests/parity.test.ts tests/parity/ --timeout 90000
       # The binary answers natively on macOS too (auth's Keychain readers
       # among them: tests/parity/auth-import.test.ts has cases only a Mac
-      # runs, with a `security` stub), so the suite runs there as well.
-      # Windows still hands those commands back.
-      parity-platforms: '["linux-x64", "darwin-arm64"]'
-      # Close to 3,000 cases, two runs each: some 18 minutes on a developer
-      # machine, more on a hosted runner.
-      parity-timeout-minutes: 60
+      # runs, with a `security` stub), and on Windows: the suites run on all
+      # three. What Windows still hands back (a message read from stdin, the
+      # browser imports, relay init) each case marks (`handback: { win32 }`)
+      # and shows reaching the JavaScript there.
+      parity-platforms: '["linux-x64", "darwin-arm64", "win32-x64"]'
+      # Close to 3,000 cases, two runs each, and the zone runs: some 18
+      # minutes on a developer machine, more on a hosted runner.
+      parity-timeout-minutes: 75
       # Every command is answered by the binary itself; the parity job covers
-      # those that need a token and Slack. On Windows a few still hand back
-      # to the JavaScript (the sent log, file writes, the long-running ones):
-      # `sent` shows both here.
+      # those that need a token and Slack.
       smoke: slack --version
       smoke-extra: |
         [native] slack --version => (rust, release)
@@ -61,17 +70,74 @@ jobs:
         slack-hub watch --help => slack watch <target>
         [native] slack search --help => slack search <query>
         [native] slack news --help => slack news
-        slack auth ls => No workspaces configured
-        [native:linux,darwin] [handback:win32] slack sent => No sent messages match
+        [native] slack auth ls => No workspaces configured
+        [native] slack sent => No sent messages match
 
   # The parity suites run on darwin-arm64 in the build above, against the
   # binary that ships (parity-platforms). The Rust's own unit tests have
   # macOS branches too (the zone tables of rs/src/*_macos.rs): they run here.
+  # tz::tests::every_zone_is_read_as_bun_reads_it asks bun for the local
+  # time of every zone at every moment the binary may print, and fails
+  # without it on CI: bun is installed here and on Linux.
   cargo-test-macos:
     name: Rust unit tests on macOS
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: cargo test --release --locked --manifest-path rs/Cargo.toml
+
+  cargo-test-linux:
+    name: Rust unit tests on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: cargo test --release --locked --manifest-path rs/Cargo.toml
+
+  # The same on Windows, whose branches the other runs never take: the local
+  # zone ICU finds without TZ (rs/src/tz.rs, from rs/src/winzones.rs) and the
+  # clock jiff reads there. tz::tests::windows_clock_as_bun_gives_it checks
+  # both against bun itself, so bun is installed; it runs again below under
+  # other Windows zones and home regions, the two things ICU reads.
+  cargo-test-windows:
+    name: Rust unit tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
       - run: cargo test --locked --manifest-path rs/Cargo.toml
+      - name: The local zone against bun, under other Windows zones
+        # Windows PowerShell: Set-WinHomeLocation is its International module.
+        shell: powershell
+        run: |
+          # (Windows zone, home region GeoID): what ICU maps to a zone.
+          $cases = @(
+            @("Tokyo Standard Time", 122),          # Japan: Asia/Tokyo
+            @("India Standard Time", 113),          # India: Asia/Calcutta, named Asia/Kolkata
+            @("Eastern Standard Time", 244),        # United States: America/New_York
+            @("Eastern Standard Time", 39),         # Canada: America/Toronto
+            @("FLE Standard Time", 241),            # Ukraine: Europe/Kiev, named Europe/Kyiv
+            @("Pacific Standard Time_dstoff", 244)  # daylight saving time off
+          )
+          foreach ($c in $cases) {
+            tzutil /s $c[0]
+            Set-WinHomeLocation -GeoId $c[1]
+            Write-Host "::group::$($c[0]), GeoId $($c[1])"
+            cargo test --locked --manifest-path rs/Cargo.toml --bin slack windows_clock_as_bun_gives_it -- --nocapture
+            $status = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($status -ne 0) { exit $status }
+          }

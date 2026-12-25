@@ -1,0 +1,4 @@
+# Text files keep LF on every system, Windows included (actions/checkout
+# there writes CR LF otherwise): the parity suites and the table generators
+# read the sources as they are committed.
+* text=auto eol=lf

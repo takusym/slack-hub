@@ -10,9 +10,9 @@
 // binary's own. Gates drop the quiet-hours clock (SLACK_QUIET_TZ=Invalid/Zone)
 // except the cases about it, whose minute the runner normalises. A case that
 // passes the code reads it from the TypeScript's preview first.
-import { describe, test, expect } from "../harness.ts";
+import { describe, expect } from "../harness.ts";
 import {
-  ENABLED, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, run, same, user,
+  caseTest, ENABLED, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, run, same, user,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
 
@@ -23,7 +23,7 @@ const SESSION = { SLACK_TOKEN: "xoxc-session", SLACK_COOKIE: "xoxd-c" };
 function sessionParity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -53,7 +53,7 @@ async function codeFor(c: Case): Promise<string> {
 function confirmed(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 90_000 }, async () => {
+      caseTest(c, 90_000, async () => {
         const code = await codeFor(c);
         const cc = q({ ...c, args: [...c.args, `--code=${code}`] });
         const tsOut = await run(TS_IMPL, cc);

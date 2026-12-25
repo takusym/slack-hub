@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  ENABLED, HERE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, run, same,
+  STDIN_TEXT_ON_WINDOWS, backOnWindows, caseTest, WIN, ENABLED, HERE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, run, same,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
 import { redactJson } from "./redact-corpus.ts";
@@ -32,7 +32,7 @@ import { redactJson } from "./redact-corpus.ts";
 function nativeParity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -86,11 +86,11 @@ const ADD: Case[] = [
   { name: "add: several kinds", args: ["outbox", "add", "board", `${fake.key()}\nsee ${fake.url()}&x=1\n認証コード 482913 です\n${fake.sk()}`], files: SCOPE_DIRS, check: has("stderr", "⚠ redacted before queueing: ") },
   { name: "add: a placeholder with a ; after it is", args: ["outbox", "add", "board", "?key=xxxxxxxx; ok"], files: SCOPE_DIRS, check: has("stderr", "url-secret-param") },
   { name: "add: a placeholder is not a secret", args: ["outbox", "add", "board", "use ?token=<your token> or ?key=xxxxxxxx and order 482913 shipped"], files: SCOPE_DIRS, check: (o) => expect(o.stderr).toBe("") },
-  { name: "add: - reads stdin", args: ["outbox", "add", "board", "-"], stdin: "from stdin\nline two\n\n  \n", files: SCOPE_DIRS, check: file(NEW, "to: board\ntext: \"from stdin\\nline two\"\n") },
-  { name: "add: stdin with a secret", args: ["outbox", "add", "board", "-"], stdin: `${fake.key()}\n`, files: SCOPE_DIRS, check: has("stderr", "⚠ redacted") },
-  { name: "add: stdin that is only space", args: ["outbox", "add", "board", "-"], stdin: " \n\t\n", check: all(exits(1), has("stderr", "Error: message is empty\n")) },
-  { name: "add: empty stdin", args: ["outbox", "add", "board", "-"], check: all(exits(1), has("stderr", "Error: message is empty\n")) },
-  { name: "add: dest - (yargs makes it \"\") and an empty message read stdin", args: ["outbox", "add", "-", ""], stdin: "piped", files: SCOPE_DIRS, check: file(NEW, "to: \"\"\ntext: piped\n") },
+  backOnWindows<Case>({ name: "add: - reads stdin", args: ["outbox", "add", "board", "-"], stdin: "from stdin\nline two\n\n  \n", files: SCOPE_DIRS, check: file(NEW, "to: board\ntext: \"from stdin\\nline two\"\n") }, STDIN_TEXT_ON_WINDOWS),
+  backOnWindows<Case>({ name: "add: stdin with a secret", args: ["outbox", "add", "board", "-"], stdin: `${fake.key()}\n`, files: SCOPE_DIRS, check: has("stderr", "⚠ redacted") }, STDIN_TEXT_ON_WINDOWS),
+  backOnWindows<Case>({ name: "add: stdin that is only space", args: ["outbox", "add", "board", "-"], stdin: " \n\t\n", check: all(exits(1), has("stderr", "Error: message is empty\n")) }, STDIN_TEXT_ON_WINDOWS),
+  backOnWindows<Case>({ name: "add: empty stdin", args: ["outbox", "add", "board", "-"], check: all(exits(1), has("stderr", "Error: message is empty\n")) }, STDIN_TEXT_ON_WINDOWS),
+  backOnWindows<Case>({ name: "add: dest - (yargs makes it \"\") and an empty message read stdin", args: ["outbox", "add", "-", ""], stdin: "piped", files: SCOPE_DIRS, check: file(NEW, "to: \"\"\ntext: piped\n") }, STDIN_TEXT_ON_WINDOWS),
   { name: "add: an empty message", args: ["outbox", "add", "board", ""], check: all(exits(1), has("stderr", "Error: message is empty\n"), (o) => expect(o.files[`${OUTBOX}/`]).toBeUndefined()) },
   { name: "add: a message of spaces", args: ["outbox", "add", "board", " 　 "], check: all(exits(1), has("stderr", "Error: message is empty")) },
   { name: "add: outbox/ is a file", args: ["outbox", "add", "board", "hi"], files: { [OUTBOX]: "x" }, check: all(exits(1), has("stderr", "EEXIST")) },
@@ -335,11 +335,13 @@ const NOW = Date.now();
 const HOUR = 3_600_000;
 const q = (s: string | null) => (s === null ? "NULL" : `'${s.replaceAll("'", "''")}'`);
 type Row = { kind?: string; channel?: string; target?: string | null; ts?: string; permalink?: string | null; text?: string; sent_at?: number; pid?: number; agent_pid?: number | null; cwd?: string; git_branch?: string | null; cli?: string | null; session_id?: string | null; as_bot?: number; identity?: string | null };
+/** A working directory as process.cwd() records it: with `\` on Windows. */
+const cwdAsRecorded = (p: string): string => (WIN ? p.replaceAll("/", "\\") : p);
 const row = (r: Row): string =>
   `INSERT INTO sent (kind, channel, target, ts, permalink, text, sent_at, pid, agent_pid, host, cwd, git_branch, cli, session_id, as_bot, identity) VALUES (` +
   [q(r.kind ?? "send"), q(r.channel ?? "C00000001"), q(r.target === undefined ? "#general" : r.target), q(r.ts ?? "1700000000.000100"),
     q(r.permalink === undefined ? "https://acme.slack.com/archives/C00000001/p1700000000000100" : r.permalink), q(r.text ?? "hello"),
-    String(r.sent_at ?? 1767229200000), String(r.pid ?? 4242), r.agent_pid == null ? "NULL" : String(r.agent_pid), "'host-1'", q(r.cwd ?? "{home}/work"),
+    String(r.sent_at ?? 1767229200000), String(r.pid ?? 4242), r.agent_pid == null ? "NULL" : String(r.agent_pid), "'host-1'", q(cwdAsRecorded(r.cwd ?? "{home}/work")),
     q(r.git_branch === undefined ? "main" : r.git_branch), q(r.cli === undefined ? "claude-code" : r.cli), q(r.session_id === undefined ? "sess-1234" : r.session_id),
     String(r.as_bot ?? 0), q(r.identity ?? null)].join(", ") + ");\n";
 const LOG = SCHEMA + [
@@ -390,7 +392,7 @@ const SENT: Case[] = [
   { name: "sent: an older log gets its columns", args: ["sent", "--json"], sqlite: { [DB]: "CREATE TABLE sent (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, team TEXT, channel TEXT NOT NULL, target TEXT, ts TEXT NOT NULL, thread_ts TEXT, permalink TEXT, text TEXT NOT NULL, sent_at INTEGER NOT NULL, pid INTEGER NOT NULL, agent_pid INTEGER, host TEXT, cwd TEXT NOT NULL, git_branch TEXT, cli TEXT, session_id TEXT, as_bot INTEGER NOT NULL DEFAULT 0, collected_at INTEGER, answer TEXT, answer_exit INTEGER, delivered_at INTEGER);\nINSERT INTO sent (kind, channel, ts, text, sent_at, pid, cwd) VALUES ('send', 'C1', '1.2', 'old', 1, 2, '/');\n" } },
   { name: "sent: odd values", args: ["sent"], sqlite: { [DB]: `${SCHEMA}INSERT INTO sent (kind, channel, target, ts, text, sent_at, pid, agent_pid, cwd, cli, session_id) VALUES ('x', 'C1', NULL, '1.2', 'a\nb', 1.5e12, 3.5, 0, '/', 'c', '');\nINSERT INTO sent (kind, channel, ts, text, sent_at, pid, cwd, permalink) VALUES ('sendlonger', 'C2', 'ts', '', 0, 9007199254740993, 'x', '');\n` } },
   { name: "sent: odd values as JSON", args: ["sent", "--json"], sqlite: { [DB]: `${SCHEMA}INSERT INTO sent (kind, channel, ts, text, sent_at, pid, agent_pid, cwd, answer_exit) VALUES ('x', 'C1', '1.2', 'é "', 1.5e12, 9007199254740993, 1e308, '/', -0.0);\n` } },
-  { name: "sent: the log's mode is made 600", args: ["sent"], sqlite: SEEDED, modes: { [DB]: 0o644 }, check: (o) => expect(o.files[DB]).toContain('"mode": "600"') },
+  { name: "sent: the log's mode is made 600", args: ["sent"], sqlite: SEEDED, modes: { [DB]: 0o644 }, check: (o) => { if (!WIN) expect(o.files[DB]).toContain('"mode": "600"'); } },
   { name: "sent: no token needed", args: ["sent"], env: { SLACK_TOKEN: null }, sqlite: SEEDED, check: exits(0) },
   { name: "sent: --help", args: ["sent", "--help"], check: exits(0) },
 ];

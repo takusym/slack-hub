@@ -32,6 +32,12 @@ if (BIN_DIR && !existsSync(RUST_BIN)) {
   throw new Error(`RUSTIFY_BIN_DIR is set, but ${RUST_BIN} does not exist: the binary under test is missing`);
 }
 export const SELF = process.env.PARITY_SELF === "1";
+/** The system the suites run on, as node's process.platform names it. */
+export type Os = "linux" | "darwin" | "win32";
+export const OS = process.platform as Os;
+export const WIN = OS === "win32";
+/** Per system: why a case is not run there, or why the binary hands it back there. */
+export type ByOs = Partial<Record<Os, string>>;
 export const DUMP = process.env.PARITY_DUMP;
 export function dump(name: string, outcomes: Record<string, Outcome>): void {
   if (!DUMP) return;
@@ -108,6 +114,13 @@ export type Setup = {
    *  `stream` and `tail` derive cursors and `oldest` from `Date.now()`, in
    *  their requests, output and state files. The first offset that fits wins. */
   nowTs?: number[];
+  /** Not run on these systems, with why: a POSIX shell or tool in the
+   *  case, a signal Windows has no way to send. Every other system runs it. */
+  skip?: ByOs;
+  /** Handed back to the JavaScript on these systems, with why: there the
+   *  case shows that the binary reaches ts/cli.ts with the arguments as
+   *  typed (as handedBack() does), and has sent no write before it. */
+  handback?: ByOs;
 };
 export type Case = Setup & {
   name: string;
@@ -212,8 +225,18 @@ export function sqliteDump(path: string, t0: number, t1: number, clean: (s: stri
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
   const db = new Database(path, { readonly: true });
+  // Each statement finalized before close(): one left open keeps the file
+  // open, and Windows cannot remove an open file.
+  const all = (sql: string): unknown[] => {
+    const statement = db.prepare(sql);
+    try {
+      return statement.all();
+    } finally {
+      statement.finalize();
+    }
+  };
   try {
-    const schema = db.query("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").all() as { type: string; name: string; sql: string | null }[];
+    const schema = all("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name") as { type: string; name: string; sql: string | null }[];
     const value = (col: string, v: unknown): unknown => {
       if (typeof v === "string") return clean(v);
       if (typeof v === "number" && col === "pid" && v === pid) return "<pid>";
@@ -223,7 +246,7 @@ export function sqliteDump(path: string, t0: number, t1: number, clean: (s: stri
     };
     const tables: Record<string, unknown[]> = {};
     for (const t of schema.filter((r) => r.type === "table")) {
-      tables[t.name] = (db.query(`SELECT * FROM "${t.name.replaceAll('"', '""')}" ORDER BY rowid`).all() as Record<string, unknown>[])
+      tables[t.name] = (all(`SELECT * FROM "${t.name.replaceAll('"', '""')}" ORDER BY rowid`) as Record<string, unknown>[])
         .map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, value(k, v)])));
     }
     const mode = process.platform === "win32" ? undefined : (statSync(path).mode & 0o777).toString(8);
@@ -358,6 +381,41 @@ export function masker(patterns: RegExp[] = []): (s: string) => string {
   }), s);
 }
 
+/** The run's own directory as `<tmp>`. On Windows a program may spell it
+ *  with backslashes (path.win32), with forward slashes, or JSON-escaped
+ *  (backslashes doubled); each spelling becomes `<tmp>` and keeps its own
+ *  separators after it, so two outcomes still differ where the programs
+ *  spell a path differently. A drive letter in the other case becomes
+ *  `<tmp:case>`, for the same reason. */
+export function tmpPath(s: string, base: string): string {
+  if (!WIN) return s.replaceAll(base, "<tmp>");
+  const spellings = [base, base.replaceAll("\\", "/"), base.replaceAll("\\", "\\\\")];
+  const other = (p: string): string => (p[0] === p[0]!.toUpperCase() ? p[0]!.toLowerCase() : p[0]!.toUpperCase()) + p.slice(1);
+  const pairs: [string, string][] = [
+    ...spellings.map((p): [string, string] => [p, "<tmp>"]),
+    ...spellings.filter((p) => /^[A-Za-z]:/.test(p)).map((p): [string, string] => [other(p), "<tmp:case>"]),
+  ];
+  return pairs.sort((a, b) => b[0].length - a[0].length).reduce((t, [p, to]) => t.replaceAll(p, to), s);
+}
+
+/** What a Windows program needs to run, and its home: os.homedir() and the
+ *  binary read USERPROFILE there, not HOME; APPDATA and LOCALAPPDATA point
+ *  under the run's home too, so nothing reaches the runner's own profile. */
+export function windowsEnv(home: string): Record<string, string> {
+  const env: Record<string, string> = {
+    USERPROFILE: home,
+    HOMEDRIVE: home.slice(0, 2),
+    HOMEPATH: home.slice(2),
+    APPDATA: join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: join(home, "AppData", "Local"),
+  };
+  for (const k of ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "PATHEXT", "ComSpec", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS"]) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  return env;
+}
+
 export type Impl = { cmd: string; args: string[] };
 export const TS_IMPL: Impl = { cmd: "bun", args: [process.env.PARITY_TS === "dist" ? join(ROOT, "dist", "cli.js") : TS_ENTRY] };
 export const RS_IMPL: Impl = SELF ? TS_IMPL : { cmd: RUST_BIN, args: [] };
@@ -415,7 +473,7 @@ export function same(rs: Outcome, ts: Outcome): void {
 }
 
 export async function run(impl: Impl, c: Setup & { args: string[] }, extraEnv: Env = {}): Promise<Outcome> {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "slack-parity-")));
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "slack-parity-")));
   const home = join(base, "home");
   const cwd = join(home, "work");
   mkdirSync(cwd, { recursive: true });
@@ -431,6 +489,7 @@ export async function run(impl: Impl, c: Setup & { args: string[] }, extraEnv: E
       SLACK_API_BASE: `${mock.baseUrl}/api`,
       SLACK_TOKEN: "xoxp-fake",
       BUN_RUNTIME_TRANSPILER_CACHE_PATH: BUN_CACHE,
+      ...(WIN ? windowsEnv(home) : {}),
     };
     for (const [k, v] of Object.entries({ ...c.env, ...extraEnv })) {
       if (v === null) delete env[k];
@@ -475,7 +534,7 @@ export async function run(impl: Impl, c: Setup & { args: string[] }, extraEnv: E
     const t1 = Date.now();
     // The run's own temp path, mock port, ISO times (isoNow) and pinlog stamps (jstNow) are what differ between two runs.
     const mask = masker(c.mask);
-    const clean = (s: string): string => mask(nowTs(jstNow(isoNow(outboxName(s.replaceAll(base, "<tmp>").replaceAll(mock.baseUrl, "<mock>"), t0, t1, pid), t0, t1), t0, t1), t0, t1, c.nowTs));
+    const clean = (s: string): string => mask(nowTs(jstNow(isoNow(outboxName(tmpPath(s, base).replaceAll(mock.baseUrl, "<mock>"), t0, t1, pid), t0, t1), t0, t1), t0, t1, c.nowTs));
     const header = (h: string | string[] | undefined): string | null => (h === undefined ? null : clean(Array.isArray(h) ? h.join(", ") : h));
     const outcome: Outcome = {
       exit: res.exit,
@@ -509,7 +568,15 @@ export async function run(impl: Impl, c: Setup & { args: string[] }, extraEnv: E
     return outcome;
   } finally {
     await mock.stop();
-    rmSync(base, { recursive: true, force: true });
+    // Windows: a file the run's processes had open may take a moment to go,
+    // and a process the run started may still be in the directory (the shell
+    // of an --async callback, after its file is written): Windows will not
+    // remove a directory in use, so the runner's temp is left with it there.
+    try {
+      rmSync(base, { recursive: true, force: true, maxRetries: 10 });
+    } catch (e) {
+      if (!WIN || (e as NodeJS.ErrnoException).code !== "EBUSY") throw e;
+    }
   }
 }
 
@@ -622,11 +689,99 @@ export const PROFILES = JSON.stringify({
 }, null, 2);
 export const PROFILES_FILE = { ".config/slack-cli/profiles.json": PROFILES };
 
-export const has = (where: "stdout" | "stderr", text: string) => (o: Outcome) => expect(o[where]).toContain(text);
+/** On Windows a path a check names with `/` is printed with `\` (path.win32,
+ *  or JSON-escaped): the separators are taken as one there. The outcomes
+ *  themselves are compared as printed. */
+/** On Windows, `\` as `/`: the paths a case's check looks for, as written. */
+export const seps = (t: string): string => (WIN ? t.replace(/\\+/g, "/") : t);
+export const has = (where: "stdout" | "stderr", text: string) => (o: Outcome) => expect(seps(o[where])).toContain(seps(text));
+/** A file's (or directory's) permission bits, on the systems that have them:
+ *  Windows keeps a read-only flag only, which the outcomes still compare. */
+export const modeIs = (path: string, mode: string) => (o: Outcome) => {
+  if (!WIN) expect(o.modes[path]).toBe(mode);
+};
 export const exits = (code: number) => (o: Outcome) => expect(o.exit).toBe(code);
 export const all = (...checks: ((o: Outcome) => void)[]) => (o: Outcome) => checks.forEach((c) => c(o));
 
 // ─────────────────────────────── suites ───────────────────────────────
+
+/** Why a case cannot be run on this system, if it cannot: its own `skip`,
+ *  or on Windows a signal it is ended by (Windows has no way to send a
+ *  console program SIGINT or SIGTERM from here: node's kill() ends it at
+ *  once, and a hand-back's bun outlives it). */
+export function skipHere(c: Setup): string | undefined {
+  const own = c.skip?.[OS];
+  if (own) return own;
+  if (WIN && c.stop) return `ended by ${c.stop.signal}`;
+  if (WIN && c.killAfter !== undefined) return "ended by SIGTERM";
+  return undefined;
+}
+
+/** `c` without its check: compared, and nothing more looked for. */
+export function withoutCheck<T extends { check?: unknown }>(c: T): Omit<T, "check"> {
+  const { check: _, ...rest } = c;
+  return rest;
+}
+
+/** `c`, handed back to the JavaScript on Windows (its `handback`), with why. */
+export function backOnWindows<T extends Setup>(c: T, why: string): T {
+  return { ...c, handback: { ...c.handback, win32: c.handback?.win32 ?? why } };
+}
+
+/** Why a command that reads stdin as ts/cli.ts stdinText does (`await
+ *  Bun.stdin.text()`) is handed back on Windows: there bun 1.4 ends it at
+ *  that line, exit 0 and nothing said, before it has read a byte. */
+export const STDIN_TEXT_ON_WINDOWS = "bun 1.4's Bun.stdin.text() ends the command, exit 0, nothing said";
+
+/** Slack methods that change something: a case the binary hands back must
+ *  not have sent any of them first (the JavaScript would send it again). */
+export const WRITE_METHOD = /^(chat\.(postMessage|update|delete|scheduleMessage|deleteScheduledMessage|meMessage)|reactions\.(add|remove)|files\.(completeUploadExternal|delete)|conversations\.(create|invite|rename|archive|kick|setTopic|setPurpose)|pins\.(add|remove)|stars\.(add|remove)|saved\.(add|update|delete)|drafts\.(create|update|delete)|slackLists\.|agents\.)/;
+
+/** The binary on a case that it hands back here (`handback`): it must reach
+ *  the package's ts/cli.ts with the arguments as typed, under bun, having
+ *  sent no write. */
+export async function expectHandedBack(c: Case | Route): Promise<void> {
+  const root = pkg();
+  try {
+    const out = await run(RS_IMPL, c, { SLACK_HUB_PACKAGE_ROOT: root, RUSTIFY_HANDBACK_TRACE: null });
+    const typed = c.args.map((a) => a.replaceAll("{home}", join("<tmp>", "home")).replaceAll("{base}", "<tmp>").replaceAll("{mock}", "<mock>"));
+    expect({ stdout: out.stdout, stderr: out.stderr, exit: out.exit }).toEqual({ stdout: `${JSON.stringify({ handedBack: typed, runtime: "bun" })}\n`, stderr: "", exit: 0 });
+    expect(out.requests.map((r) => r.method).filter((m) => WRITE_METHOD.test(m))).toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** One case of a suite, as `test(name, …)` with the case's marks for this
+ *  system: skipped where it cannot run, and where the binary hands it back,
+ *  a check that it does (expectHandedBack) instead of `body`. */
+export function caseTest(c: Case | Route, timeout: number, body: () => Promise<void>): void {
+  const skip = skipHere(c);
+  if (skip) {
+    test.skip(`${c.name} [not on ${OS}: ${skip}]`, () => {});
+    return;
+  }
+  const back = c.handback?.[OS];
+  if (back && !SELF) {
+    test(`${c.name} [handed back on ${OS}: ${back}]`, { timeout }, () => expectHandedBack(c));
+    return;
+  }
+  // The case's `check` once the outcomes have been compared: what differs
+  // between the two is the first thing a failure says, and both must pass.
+  test(c.name, { timeout }, async () => {
+    const withCheck = c as Case;
+    const check = withCheck.check;
+    if (!check) return body();
+    const seen: Outcome[] = [];
+    withCheck.check = (o: Outcome) => void seen.push(o);
+    try {
+      await body();
+    } finally {
+      withCheck.check = check;
+    }
+    for (const o of seen) check(o);
+  });
+}
 
 /** Each case once per implementation; the Rust's outcome must equal the
  *  TypeScript's. `check` runs on the TypeScript's outcome first, so a case
@@ -634,7 +789,7 @@ export const all = (...checks: ((o: Outcome) => void)[]) => (o: Outcome) => chec
 export function parity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -649,7 +804,7 @@ export function parity(title: string, cases: Case[]): void {
 /** A package root as npm installs one: its ts/cli.ts only prints its arguments
  *  and runtime; its dist/cli.js, a decoy, fails. */
 export const pkg = (): string => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "slack-parity-pkg-")));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "slack-parity-pkg-")));
   mkdirSync(join(root, "ts"));
   mkdirSync(join(root, "dist"));
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "slack-hub" }));
@@ -664,7 +819,7 @@ export type Route = Setup & { name: string; args: string[]; native?: false; requ
 export function handedBack(title: string, routes: Route[]): void {
   describe.skipIf(!ENABLED || SELF)(title, () => {
     for (const r of routes) {
-      test(r.name, { timeout: 60_000 }, async () => {
+      caseTest(r, 60_000, async () => {
         const root = pkg();
         try {
           const out = await run(RS_IMPL, r, { SLACK_HUB_PACKAGE_ROOT: root });
@@ -683,7 +838,7 @@ export function handedBack(title: string, routes: Route[]): void {
 export function nativeWithRoot(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED || SELF)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const root = pkg();
         try {
           const tsOut = await run(TS_IMPL, c);
@@ -764,7 +919,8 @@ export const PTY = [
   "sys.exit(os.waitstatus_to_exitcode(status) % 256)",
 ].join("\n");
 export const HAVE_PTY = process.platform !== "win32" && spawnSync("python3", ["-I", "-B", "-c", "import pty"]).status === 0;
-if (BIN_DIR && !HAVE_PTY) throw new Error("RUSTIFY_BIN_DIR is set, but python3's pty module is missing: the terminal cases would be skipped");
+// Windows has no pty module; its terminal cases are skipped (onATerminal).
+if (BIN_DIR && !HAVE_PTY && !WIN) throw new Error("RUSTIFY_BIN_DIR is set, but python3's pty module is missing: the terminal cases would be skipped");
 // -I -B: python itself must leave nothing in HOME (bytecode caches).
 export const onTerminal = (impl: Impl, typed: Case["typed"] = []): Impl => ({ cmd: "python3", args: ["-I", "-B", "-c", PTY, JSON.stringify(typed), impl.cmd, ...impl.args] });
 
@@ -772,7 +928,7 @@ export const onTerminal = (impl: Impl, typed: Case["typed"] = []): Impl => ({ cm
 export function onATerminal(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED || !HAVE_PTY)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(onTerminal(TS_IMPL, c.typed), c);
         c.check?.(tsOut);
         const rsOut = await run(onTerminal(RS_IMPL, c.typed), c);

@@ -156,7 +156,14 @@ fn pid_alive(pid: &str) -> Option<bool> {
     Some(r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
-#[cfg(not(unix))]
+/// On Windows libuv's kill(pid, 0), as bun's process.kill runs it there.
+#[cfg(windows)]
+fn pid_alive(pid: &str) -> Option<bool> {
+    let n: i32 = pid.parse().ok()?;
+    Some(crate::stream::pid_alive(f64::from(n)))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_: &str) -> Option<bool> {
     None
 }
@@ -412,10 +419,13 @@ fn state_from_file(file: &str) -> String {
         match std::fs::read(file) {
             Ok(b) => b,
             Err(e) => {
-                let why = match (e.raw_os_error(), file.is_empty()) {
-                    (Some(2), true) => "ENOENT: no such file or directory, open".to_string(),
-                    (Some(2), false) => format!("ENOENT: no such file or directory, open '{file}'"),
-                    (Some(21), _) if cfg!(unix) => "EISDIR: illegal operation on a directory, read".to_string(),
+                // ENOENT; on Windows ERROR_FILE_NOT_FOUND, and for the empty
+                // path ERROR_PATH_NOT_FOUND, both ENOENT to bun.
+                let missing = e.raw_os_error() == Some(2) || (cfg!(windows) && file.is_empty() && e.raw_os_error() == Some(3));
+                let why = match (missing, file.is_empty()) {
+                    (true, true) => "ENOENT: no such file or directory, open".to_string(),
+                    (true, false) => format!("ENOENT: no such file or directory, open '{file}'"),
+                    _ if crate::settings::is_dir_read(&e, file) => "EISDIR: illegal operation on a directory, read".to_string(),
                     _ => send::hand_back(),
                 };
                 out::err(&format!("Error: cannot read --file {file}: {why}"));

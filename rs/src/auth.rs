@@ -141,7 +141,7 @@ pub fn save(ready: &Ready, argv: &Argv) -> ! {
     serve(|| cmd_save(&ready.cfg, save_opts(argv)?))
 }
 
-/// `auth ls` (`status`).
+/// `auth ls` (`list`, `status`).
 pub fn ls(ready: &Ready, argv: &Argv) -> ! {
     serve(|| cmd_ls(&ready.cfg, workspace_opts(argv)?))
 }
@@ -252,10 +252,6 @@ fn piped_token() -> Result<Option<String>, HandBack> {
 /// ts/auth.ts saveToken without a readline: verify with auth.test, then
 /// add the profile to profiles.json under `--name` or the team's slug.
 fn save_token(cfg: &Config, token: &str, name_override: Option<&str>) -> Result<i32, HandBack> {
-    // profiles.json's mode, as on Linux and macOS.
-    if !cfg!(unix) {
-        return Err(HandBack);
-    }
     // `Authorization: Bearer <token>`: bun's fetch trims a header value and
     // refuses some characters; only plain visible ASCII is sent as typed.
     if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
@@ -359,7 +355,7 @@ fn cmd_tokens(cfg: &Config, o: WorkspaceOpts) -> Result<i32, HandBack> {
     Ok(0)
 }
 
-/// `auth ls` (`status`).
+/// `auth ls` (`list`, `status`).
 fn cmd_ls(cfg: &Config, o: WorkspaceOpts) -> Result<i32, HandBack> {
     cfg.check_workspace(o.workspace.as_deref())?;
     let profiles = listed(cfg)?;
@@ -369,17 +365,14 @@ fn cmd_ls(cfg: &Config, o: WorkspaceOpts) -> Result<i32, HandBack> {
     }
     for Listed { name, profile, current } in &profiles {
         let url = js::coalesce(profile.get("url"), None).map(|u| js::to_string(Some(u))).unwrap_or_default();
-        out::out(&format!("{}{name}  {}  ({})  {url}", if *current { "* " } else { "  " }, field(profile, "team"), field(profile, "user")));
+        let user = if js::truthy(profile.get("user")) { format!("  ({})", field(profile, "user")) } else { String::new() };
+        out::out(&format!("{}{name}  {}{user}  {url}", if *current { "* " } else { "  " }, field(profile, "team")));
     }
     Ok(0)
 }
 
 /// `auth save --envfile f`: ts/auth.ts cmdAuthSave.
 fn cmd_save(cfg: &Config, o: SaveOpts) -> Result<i32, HandBack> {
-    // path.resolve and the chmods are those of Linux and macOS.
-    if !cfg!(unix) {
-        return Err(HandBack);
-    }
     let ws = o.workspace.as_deref();
     cfg.check_workspace(ws)?;
     let profiles = listed(cfg)?;
@@ -399,7 +392,7 @@ fn cmd_save(cfg: &Config, o: SaveOpts) -> Result<i32, HandBack> {
         _ => fail(&format!("Workspace \"{name}\" has no session cookie. Run: slack auth chrome -w {name} or slack auth firefox -w {name}")),
     };
     let Some(Value::String(token)) = selected.profile.get("token") else { return Err(HandBack) };
-    let path = pw::resolve(&cfg.cwd, &o.envfile);
+    let path = pw::resolve(&cfg.cwd, &o.envfile).ok_or(HandBack)?;
     pw::save_to_env_file(Path::new(&path), &[("SLACK_TOKEN", token.as_str()), ("SLACK_COOKIE", cookie.as_str())])?;
     out::out(&format!("Saved token and cookie for workspace \"{name}\" to {path}"));
     Ok(0)
@@ -408,9 +401,6 @@ fn cmd_save(cfg: &Config, o: SaveOpts) -> Result<i32, HandBack> {
 /// `auth use <name> [-g]`: the `.slack-cli/` of the working directory is
 /// made first, also when the name turns out not to be a profile.
 fn cmd_use(cfg: &Config, o: NameOpts) -> Result<i32, HandBack> {
-    if !cfg!(unix) {
-        return Err(HandBack);
-    }
     cfg.check_workspace(o.workspace.as_deref())?;
     let store = Store::load(&cfg.home())?;
     let known = store.has(&o.name)?;
@@ -428,9 +418,6 @@ fn cmd_use(cfg: &Config, o: NameOpts) -> Result<i32, HandBack> {
 
 /// `auth logout <name>` (`rm`, `remove`).
 fn cmd_logout(cfg: &Config, o: NameOpts) -> Result<i32, HandBack> {
-    if !cfg!(unix) {
-        return Err(HandBack);
-    }
     cfg.check_workspace(o.workspace.as_deref())?;
     let mut store = Store::load(&cfg.home())?;
     if !store.has(&o.name)? {
@@ -446,9 +433,6 @@ fn cmd_logout(cfg: &Config, o: NameOpts) -> Result<i32, HandBack> {
 /// The profiles it lists first are held with stderr until the answer is
 /// certain to be given here.
 fn cmd_login(cfg: &Config, o: LoginOpts) -> Result<i32, HandBack> {
-    if !cfg!(unix) {
-        return Err(HandBack);
-    }
     cfg.check_workspace(o.workspace.as_deref())?;
     let existing = listed(cfg)?;
     if !existing.is_empty() {
@@ -488,6 +472,8 @@ thread_local! {
 /// `Buffer#toString("utf8")` decodes it. A stdin that is closed or a
 /// directory is the JavaScript's to report.
 fn read_stdin() -> Result<String, HandBack> {
+    // On Windows bun's `for await (const chunk of process.stdin)` is the
+    // JavaScript's to read (rs/src/escapes.rs stdin_bytes says why).
     if !cfg!(unix) {
         return Err(HandBack);
     }
@@ -508,8 +494,11 @@ fn read_stdin() -> Result<String, HandBack> {
 
 /// Before a hand-back: what was read from stdin, at fd 0 again, for the
 /// JavaScript to read from the start. An unlinked temporary file holds it.
+/// Elsewhere the JavaScript is a child process, fed it through a pipe.
 fn give_back_stdin() {
     let Some(bytes) = STDIN.with(|s| s.borrow_mut().take()) else { return };
+    #[cfg(not(unix))]
+    js_fallback::feed_stdin(bytes);
     #[cfg(unix)]
     {
         use std::io::{Seek, Write};
@@ -532,9 +521,9 @@ fn give_back_stdin() {
             }
             break;
         }
+        out::err("slack: stdin was read and cannot be given to the JavaScript; rerun with SLACK_HUB_NO_NATIVE=1");
+        out::exit(1)
     }
-    out::err("slack: stdin was read and cannot be given to the JavaScript; rerun with SLACK_HUB_NO_NATIVE=1");
-    out::exit(1)
 }
 
 #[cfg(test)]

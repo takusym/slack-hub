@@ -13,7 +13,7 @@
 import { describe, test, expect } from "../harness.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ENABLED, HERE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, has, run, same, user, type Case, type InlineFixtures, type Outcome } from "./runner.ts";
+import { ENABLED, caseTest, HERE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, has, run, same, user, type Case, type InlineFixtures, type Outcome } from "./runner.ts";
 import { bunGives } from "./ask-model.ts";
 import { applyInvalidNotice, askBuildResolvedText, askBuildText, askBuildVoidText, type AskLang } from "../../ts/ask.ts";
 import { pollBuildClosedText, pollBuildText } from "../../ts/poll.ts";
@@ -26,7 +26,7 @@ function askParity(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const raw of cases) {
       const c = q(raw);
-      test(c.name, { timeout: 60_000 }, async () => {
+      caseTest(c, 60_000, async () => {
         const tsOut = await run(TS_IMPL, c);
         c.check?.(tsOut);
         expect(tsOut.signal).toBeNull();
@@ -50,7 +50,7 @@ async function codeFor(c: Case): Promise<string> {
 function confirmed(title: string, cases: Case[]): void {
   describe.skipIf(!ENABLED)(title, () => {
     for (const c of cases) {
-      test(c.name, { timeout: 90_000 }, async () => {
+      caseTest(c, 90_000, async () => {
         const code = await codeFor(c);
         const cc = q({ ...c, args: [...c.args, `--code=${code}`] });
         const tsOut = await run(TS_IMPL, cc);

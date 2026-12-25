@@ -110,16 +110,6 @@ fn iso_fields(s: &str) -> Option<([i64; 7], Option<i64>)> {
     Some(([y, mo, d, h, mi, sec, ms], offset))
 }
 
-/// The local zone as `Date` uses it, as jiff knows it; `HandBack` for one
-/// this binary cannot vouch for.
-fn local_tz(cfg: &Config) -> Result<jiff::tz::TimeZone, HandBack> {
-    let name = tz::local_zone(cfg)?;
-    if crate::quiet::DISAGREE.contains(&name) {
-        return Err(HandBack);
-    }
-    jiff::tz::TimeZone::get(name).map_err(|_| HandBack)
-}
-
 /// ts/cli.ts parsePostAt.
 pub fn parse_post_at(cfg: &Config, at: &str) -> Result<PostAt, HandBack> {
     if at.len() >= 10 && at.bytes().all(|b| b.is_ascii_digit()) {
@@ -142,7 +132,10 @@ pub fn parse_post_at(cfg: &Config, at: &str) -> Result<PostAt, HandBack> {
         None => {
             // A local time in a gap or a fold: which one JavaScriptCore picks
             // is not proven here.
-            local_tz(cfg)?.to_ambiguous_timestamp(civil).unambiguous().map_err(|_| HandBack)?.as_millisecond()
+            let (name, zone) = tz::local_tz(cfg)?;
+            let ms = zone.to_ambiguous_timestamp(civil).unambiguous().map_err(|_| HandBack)?.as_millisecond();
+            tz::vouch_zone(name, &zone, ms)?;
+            ms
         }
     };
     Ok(PostAt::At((ms as f64 / 1000.0).floor()))
@@ -168,12 +161,14 @@ type Names<'a> = (&'a [&'a str], &'a [(&'a str, &'a [(i32, &'a str)])]);
 /// `Intl.DateTimeFormat("sv-SE", { …, timeZoneName: "short" }).format(ms)`
 /// in `zone`, U+2212 as `-`; `None` outside what postat_zones.rs proves.
 fn sv_se(zone: &str, ms: i64) -> Option<String> {
+    // Where bun's zone data reads the moment otherwise (crate::tz::vouch).
+    tz::vouch_zone(zone, &jiff::tz::TimeZone::get(zone).ok()?, ms).ok()?;
     sv_se_in((&FORMULA, &NAMED), zone, ms)
 }
 
 /// The same, from one platform's names.
 fn sv_se_in((formula, named): Names, zone: &str, ms: i64) -> Option<String> {
-    if !(FROM_MS..TO_MS).contains(&ms) || crate::quiet::DISAGREE.contains(&zone) {
+    if !(FROM_MS..TO_MS).contains(&ms) {
         return None;
     }
     let tz = jiff::tz::TimeZone::get(zone).ok()?;
@@ -521,20 +516,21 @@ mod tests {
         assert_eq!(gmt(-16200).as_deref(), Some("GMT-4:30"));
         assert_eq!(gmt(0).as_deref(), Some("GMT"));
         assert_eq!((linux::FROM_MS, linux::TO_MS), (macos::FROM_MS, macos::TO_MS));
-        // Each platform's table, but for the zones quiet::DISAGREE leaves out:
-        // its names, and what bun printed at its SAMPLES.
-        type Platform<'a> = (Names<'a>, &'a [i64], &'a [(&'a str, [&'a str; 4])]);
+        // Each platform's table, but for the moments in a stretch its bun
+        // reads otherwise (tz::READ_DIFFERENTLY): its names, and what bun
+        // printed at its SAMPLES.
+        type Platform<'a> = (Names<'a>, &'a [i64], &'a [(&'a str, [&'a str; 4])], &'a [(&'a str, &'a str, &'a str)]);
         let platforms: [Platform; 2] = [
-            ((&linux::FORMULA, &linux::NAMED), &linux::SAMPLES, &linux::STAMPS),
-            ((&macos::FORMULA, &macos::NAMED), &macos::SAMPLES, &macos::STAMPS),
+            ((&linux::FORMULA, &linux::NAMED), &linux::SAMPLES, &linux::STAMPS, tz::READ_DIFFERENTLY_ICU),
+            ((&macos::FORMULA, &macos::NAMED), &macos::SAMPLES, &macos::STAMPS, tz::READ_DIFFERENTLY_MACOS),
         ];
-        for (names, samples, stamps) in platforms {
+        for (names, samples, stamps, listed) in platforms {
             assert!(names.0.windows(2).all(|w| w[0] < w[1]));
             assert!(names.1.windows(2).all(|w| w[0].0 < w[1].0));
             let mut differ = Vec::new();
             for (zone, stamps) in stamps {
                 for (t, want) in samples.iter().zip(stamps) {
-                    if crate::quiet::DISAGREE.contains(zone) {
+                    if tz::listed_in(listed, zone, *t) {
                         continue;
                     }
                     if sv_se_in(names, zone, *t).as_deref() != Some(want) {
