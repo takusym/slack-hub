@@ -409,6 +409,44 @@ pub fn resolve_channel_cached(api: &Api, lookups: &mut Lookups, token: &str, r: 
     Ok(id)
 }
 
+/// ts/todo.ts readTargetKey: the workspace and key a `read`/`thread` target
+/// is cached under. The asker's own id is part of the key: `@alice` is
+/// another DM for every person (and bot) of one workspace.
+fn read_target_key(api: &Api, lookups: &mut Lookups, token: &str, r: &str, cookie: Option<&str>) -> Option<(Value, String)> {
+    if !r.starts_with(['#', '@']) || r.strip_prefix('#').is_some_and(is_channel_id) {
+        return None;
+    }
+    let me = lookups.identity(api, token, cookie).ok()?;
+    (js::truthy(Some(&me.user_id)) && js::truthy(Some(&me.team_id))).then(|| {
+        let key = format!("read:{}:{r}", js::to_string(Some(&me.user_id)));
+        (me.team_id, key)
+    })
+}
+
+/// ts/todo.ts readTarget: a `#name` or `@name` resolved, through cache.json
+/// (an hour), and `read`. FOR LISTINGS ONLY: within the hour a name can come
+/// to mean another channel or person, which no error would show; no command
+/// that writes may look these entries up (`send` calls resolve_channel). A
+/// cached conversation Slack no longer finds is looked up again.
+pub fn read_target<T>(api: &Api, lookups: &mut Lookups, token: &str, r: &str, cookie: Option<&str>, read: impl Fn(&str) -> Result<T, Fail>) -> Result<(String, T), Fail> {
+    let at = read_target_key(api, lookups, token, r, cookie);
+    if let Some((scope, key)) = &at {
+        if let Some(hit) = lookups.cache.get(Kind::Channels, scope, key).filter(|h| !h.is_empty()) {
+            match read(&hit) {
+                Ok(v) => return Ok((hit, v)),
+                Err(Fail::Error(m)) if m.ends_with(": channel_not_found") => lookups.cache.forget(Kind::Channels, scope, key),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let id = resolve_channel(api, token, r, cookie)?;
+    if let Some((scope, key)) = at.filter(|_| !id.is_empty()) {
+        lookups.cache.set(Kind::Channels, &scope, &key, Value::String(id.clone()));
+    }
+    let v = read(&id)?;
+    Ok((id, v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

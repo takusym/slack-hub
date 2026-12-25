@@ -9,7 +9,7 @@ use crate::cache::Cache;
 use crate::cli;
 use crate::conversations::{records, replies, whole_thread};
 use crate::middleware::Ready;
-use crate::msgfmt::Fmt;
+use crate::msgfmt::{people_in, Fmt};
 use crate::yargs::Argv;
 use crate::{gate, js, out, resolve, target, writers};
 
@@ -59,13 +59,15 @@ fn opts(argv: &Argv) -> Option<Opts> {
 /// `since`).
 #[allow(clippy::too_many_arguments)] // cmdThread's own parameters
 pub fn cmd_thread(api: &Api, token: &str, target: &str, ts: &str, limit: f64, format: Format, cookie: Option<&str>, since: Option<&str>) -> Result<Vec<String>, Fail> {
-    let channel = resolve::resolve_channel(api, token, target, cookie)?;
-    let ts = target::parse_input_ts(ts).map_err(Fail::Error)?;
-    let mut msgs = if since.is_some() || format == Format::Tsv {
-        whole_thread(api, token, &channel, &ts, cookie)?
-    } else {
-        records(&replies(api, token, &channel, &ts, &js::num_to_string(limit), cookie)?)
-    };
+    let mut fmt = Fmt::new(api, Cache::new(api.cfg().home().join(".config/slack-cli/cache.json")));
+    let (_, mut msgs) = resolve::read_target(api, &mut fmt.lookups, token, target, cookie, |channel| {
+        let ts = target::parse_input_ts(ts).map_err(Fail::Error)?;
+        if since.is_some() || format == Format::Tsv {
+            whole_thread(api, token, channel, &ts, cookie)
+        } else {
+            Ok(records(&replies(api, token, channel, &ts, &js::num_to_string(limit), cookie)?))
+        }
+    })?;
     if let Some(since) = since {
         // The same ts forms the thread argument takes; anything else would
         // compare as NaN and drop every reply.
@@ -80,7 +82,7 @@ pub fn cmd_thread(api: &Api, token: &str, target: &str, ts: &str, limit: f64, fo
         Format::Jsonl => Ok(msgs.iter().map(|m| js::stringify(&writers::slim_msg(m))).collect()),
         Format::Text => {
             cli::check_mentions(&msgs);
-            let mut fmt = Fmt::new(api, Cache::new(api.cfg().home().join(".config/slack-cli/cache.json")));
+            fmt.warm(token, people_in(&msgs), cookie);
             Ok(msgs.iter().map(|m| fmt.line(token, m, None, cookie)).collect())
         }
     }

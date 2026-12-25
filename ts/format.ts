@@ -1,6 +1,6 @@
 // Text-formatting helpers: mention/date-markup resolution, day grouping.
 
-import { listConversationMembers, listUsers, userInfo, userName, type Json } from "./slack.ts";
+import { listConversationMembers, listUsers, userInfo, userName, usersInfoMany, type Json } from "./slack.ts";
 
 /** Lowercase + strip hyphens/underscores/whitespace for loose handle matching. */
 function normHandle(s: string): string {
@@ -113,7 +113,7 @@ function matchCjkRun(run: string, dir: Record<string, Json>[]): CjkMatch {
  *     could not even capture) resolves; anything only partially matching stays
  *     literal, to never notify the wrong person.
  * Resolution order: (1) workspace users.list, then (2) the target channel's
- * members (reaches Slack Connect guests absent from users.list). users.list is
+ * members absent from users.list (Slack Connect guests). users.list is
  * fail-soft: a lookup that cannot run (missing `users:read`, API error) yields an
  * "unavailable" report entry instead of aborting the send, and is never reported
  * as a definite "no-match". A name matching several users exactly is always left
@@ -181,15 +181,20 @@ export async function encodeMentionsDetailed(
 
   // Step 1: workspace users.list.
   let wsOk = false;
+  const listed = new Set<Json | undefined>();
   try {
     const wsResp = (await listUsers(token, cookie)) as { members?: Json[] };
-    resolveAgainst((wsResp.members ?? []).map(asRecord));
+    const members = (wsResp.members ?? []).map(asRecord);
+    resolveAgainst(members);
+    for (const u of members) listed.add(u.id);
     wsOk = true;
   } catch {
     wsOk = false;
   }
 
   // Step 2: channel members (fetched once) — covers external/Connect guests.
+  // A member step 1 listed was compared there and matched no pending token, so
+  // only the others are looked up; with no list, that is every member.
   // Only ever resolves tokens still "pending"; an ambiguous token stays ambiguous
   // (fail-safe: we never let channel membership guess which duplicate was meant).
   const stillPending = [...tokens].some((t) => res.get(t)!.status === "pending");
@@ -198,10 +203,11 @@ export async function encodeMentionsDetailed(
   if (stillPending && channelId) {
     channelAttempted = true;
     try {
-      const memberIds = await listConversationMembers(token, channelId, cookie);
+      const memberIds = (await listConversationMembers(token, channelId, cookie)).filter((uid) => !listed.has(uid));
+      const answers = await usersInfoMany(token, memberIds, cookie);
       const infos: Record<string, Json>[] = [];
       for (const uid of memberIds) {
-        const info = asRecord((await userInfo(token, uid, cookie)) as Json);
+        const info = asRecord(answers.get(uid) ?? ((await userInfo(token, uid, cookie)) as Json));
         const u = asRecord(info.user);
         if (typeof u.id !== "string") u.id = uid;
         infos.push(u);
@@ -387,6 +393,22 @@ export async function findUntaggedMentions(token: string, text: string, cookie?:
   return out;
 }
 
+/** The user ids resolveMentions looks up in `text`, in order, repeats included. */
+export function mentionIds(text: string): string[] {
+  const ids: string[] = [];
+  let searchOffset = 0;
+  while (true) {
+    const pos = text.indexOf("<@U", searchOffset);
+    if (pos === -1) break;
+    const rest = text.slice(pos + 2);
+    const endIdx = rest.search(/[>|]/);
+    const uid = endIdx === -1 ? rest : rest.slice(0, endIdx);
+    if (uid.length >= 9) ids.push(uid);
+    searchOffset = pos + 1;
+  }
+  return ids;
+}
+
 export async function resolveMentions(
   token: string,
   text: string,
@@ -396,19 +418,7 @@ export async function resolveMentions(
   cookie?: string,
 ): Promise<string> {
   let result = text;
-  const ids: string[] = [];
-  let search = result;
-  let searchOffset = 0;
-  while (true) {
-    const pos = search.indexOf("<@U", searchOffset);
-    if (pos === -1) break;
-    const rest = search.slice(pos + 2);
-    const endIdx = rest.search(/[>|]/);
-    const uid = endIdx === -1 ? rest : rest.slice(0, endIdx);
-    if (uid.length >= 9) ids.push(uid);
-    searchOffset = pos + 1;
-  }
-  for (const uid of ids) {
+  for (const uid of mentionIds(text)) {
     if (!cache.has(uid)) cache.set(uid, await userName(token, uid, cookie));
     const display = cache.get(uid) ?? uid;
     result = result.replaceAll(`<@${uid}>`, `@${display}`);

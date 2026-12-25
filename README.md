@@ -523,6 +523,10 @@ Notes:
   both are workspace-scoped; `--no-cache` bypasses it. Reaction state and search results
   are **never** cached — they are exactly the values that change, and Slack's search index
   already lags. A corrupt or unwritable cache is ignored and the command runs uncached.
+- `read`, `thread`, `search` and `news` use the same file for authors' handles and mentioned
+  people's display names, and `read`/`thread` for what `#name` and `@name` point to (kept per
+  signed-in user), so a rename can take up to an hour to show there. Commands that write
+  (`send`, `edit`, `react`, …) never use a listing's cached target.
 
 ### .slack-hub/ — aliases and settings per directory
 

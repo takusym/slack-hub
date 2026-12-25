@@ -2,7 +2,7 @@
 // auth.test / conversations.info / users.info twice, and a write starts fresh.
 import { describe, test, expect, beforeAll, afterAll } from "./harness.ts";
 import { startMock } from "./mock.ts";
-import { authScopes, authTest, conversationInfo, enableReadCache, reactionAdd, userName } from "../ts/slack.ts";
+import { authScopes, authTest, conversationInfo, enableReadCache, listUsers, reactionAdd, userName, usersInfoMany } from "../ts/slack.ts";
 
 const TOKEN = "xoxp-fake";
 const prevBase = process.env.SLACK_API_BASE;
@@ -82,4 +82,81 @@ test("failed metadata is retried rather than cached", async () => {
   await userName(TOKEN, "U00000009");
   await userName(TOKEN, "U00000009");
   expect(count("users.info") - before).toBe(2);
+});
+
+test("the directory is read once for several users of it, and again after a write or a failure", async () => {
+  const pages = await startMock({
+    inline: {
+      "users.list": { __sequence: [
+        { ok: false, error: "missing_scope" },
+        { ok: true, members: [{ id: "U00000001", name: "alice" }], response_metadata: { next_cursor: "p2" } },
+        { ok: true, members: [{ id: "U00000002", name: "bob" }] },
+      ] },
+      "reactions.add": { ok: true },
+    },
+  });
+  process.env.SLACK_API_BASE = `${pages.baseUrl}/api`;
+  const lists = (): number => pages.requests.filter((q) => q.method === "users.list").length;
+  try {
+    enableReadCache();
+    await expect(listUsers(TOKEN)).rejects.toThrow("missing_scope");
+    const both = { members: [{ id: "U00000001", name: "alice" }, { id: "U00000002", name: "bob" }] };
+    expect(await listUsers(TOKEN)).toEqual(both);
+    expect(await listUsers(TOKEN)).toEqual(both);
+    expect(lists()).toBe(3); // the failure, then two pages once
+    await listUsers("xoxp-other");
+    expect(lists()).toBe(4); // another token sees its own directory
+    await reactionAdd(TOKEN, "C00000001", "1700000000.000100", "eyes");
+    await listUsers(TOKEN);
+    expect(lists()).toBe(5);
+  } finally {
+    process.env.SLACK_API_BASE = `${mock.baseUrl}/api`;
+    await pages.stop();
+  }
+});
+
+describe("usersInfoMany", () => {
+  const id = (i: number): string => `U000000${String(i).padStart(2, "0")}`;
+  const people = (n: number): string[] => Array.from({ length: n }, (_, i) => id(i));
+  const user = (u: string): Record<string, unknown> => ({ ok: true, user: { id: u, name: `n${u}` } });
+  async function lookUp(ids: string[], inline: Record<string, unknown>) {
+    const m = await startMock({ inline, answerDelayMs: 20 });
+    process.env.SLACK_API_BASE = `${m.baseUrl}/api`;
+    enableReadCache();
+    try {
+      const answers = await usersInfoMany(TOKEN, ids);
+      let most = 0;
+      for (const r of m.requests) most = Math.max(most, m.requests.filter((o) => o.at! <= r.at! && o.done! > r.at!).length);
+      return { answers, asked: m.requests.length, most };
+    } finally {
+      process.env.SLACK_API_BASE = `${mock.baseUrl}/api`;
+      await m.stop();
+    }
+  }
+
+  test("asks side by side, eight at most, each person once", async () => {
+    const ids = people(20);
+    const r = await lookUp([...ids, ...ids], Object.fromEntries(ids.map((u) => [`users.info__user=${u}`, user(u)])));
+    expect([...r.answers.keys()].sort()).toEqual(ids);
+    expect(r.answers.get(id(3))).toEqual(user(id(3)) as never);
+    expect(r.asked).toBe(20);
+    expect(r.most).toBeGreaterThan(4);
+    expect(r.most).toBeLessThanOrEqual(8);
+  });
+
+  test("a person Slack does not know is null, and the rest are still asked", async () => {
+    const ids = people(12);
+    const r = await lookUp(ids, { ...Object.fromEntries(ids.map((u) => [`users.info__user=${u}`, user(u)])), [`users.info__user=${id(0)}`]: { ok: false, error: "user_not_found" } });
+    expect(r.answers.get(id(0))).toBe(null);
+    expect(r.answers.size).toBe(12);
+  });
+
+  test("a rate limit is not waited out: no more requests start, and those ids are left out", async () => {
+    const ids = people(30);
+    const started = Date.now();
+    const r = await lookUp(ids, Object.fromEntries(ids.map((u) => [`users.info__user=${u}`, { __status: 429, __retryAfter: 30, ok: false }])));
+    expect(r.answers.size).toBe(0);
+    expect(r.asked).toBe(8);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
 });

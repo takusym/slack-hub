@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, mockModule, beforeEach, afterEach } from "./harness.ts";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,7 @@ const behaviour = {
   addRateLimits: 0,
   historyPages: [] as unknown[],
   teamId: "T_ONE",
+  userId: "U_ME",
 };
 
 mockModule("../ts/slack.ts", () => {
@@ -35,7 +36,7 @@ mockModule("../ts/slack.ts", () => {
     authTest: vi.fn(async () => {
       calls.push("auth.test");
       if (behaviour.authFails) throw behaviour.authFails;
-      return { team: "t", teamId: behaviour.teamId, url: "", user: "me", userId: "U_ME" };
+      return { team: "t", teamId: behaviour.teamId, url: "", user: "me", userId: behaviour.userId };
     }),
     reactionsGet: vi.fn(async () => {
       calls.push("get");
@@ -77,6 +78,8 @@ const {
   todoDoctor,
   withRateLimitRetry,
   resolveChannelCached,
+  readTarget,
+  warmNames,
   resetSelfIdForTests,
   _internals,
 } = await import("../ts/todo.ts");
@@ -522,6 +525,85 @@ describe("cache", () => {
     expect(await resolveChannelCached("tok", "#general", resolve)).toBe("C1");
     expect(resolves).toBe(2); // nothing was cached
     behaviour.authFails = undefined;
+  });
+
+  test("several entries are one write, and expired ones leave the file", () => {
+    cacheMod.setCacheEnabled(true);
+    cacheMod.cacheSet("users", "T_ONE", "U_OLD", "gone");
+    now += cacheMod.CACHE_TTL_MS + 1;
+    cacheMod.cacheSetMany("users", "T_ONE", [["U1", "alice"], ["name:U1", "Alice A"]]);
+    const file = JSON.parse(readFileSync(join(dir, "cache.json"), "utf8")) as { users: Record<string, { value: string }> };
+    expect(Object.entries(file.users).map(([k, v]) => [k, v.value])).toEqual([["T_ONE\tU1", "alice"], ["T_ONE\tname:U1", "Alice A"]]);
+    // An unknown workspace is not written at all.
+    cacheMod.cacheSetMany("users", "", [["U2", "bob"]]);
+    expect(readFileSync(join(dir, "cache.json"), "utf8")).not.toContain("bob");
+  });
+
+  test("readTarget: a name is looked up once an hour, and only listings see it", async () => {
+    cacheMod.setCacheEnabled(true);
+    let resolves = 0;
+    const resolve = async () => { resolves++; return `C${resolves}`; };
+    const read = async (id: string) => `history of ${id}`;
+    expect(await readTarget("tok", "#general", resolve, read)).toEqual({ channelId: "C1", value: "history of C1" });
+    expect(await readTarget("tok", "#general", resolve, read)).toEqual({ channelId: "C1", value: "history of C1" });
+    expect(resolves).toBe(1);
+    // A command that writes (todo set) must not be handed the listing's entry.
+    expect(await resolveChannelCached("tok", "#general", resolve)).toBe("C2");
+    // IDs and permalinks name the conversation themselves: no auth.test, no entry.
+    calls.length = 0;
+    await readTarget("tok2", "#C00000001", resolve, read);
+    await readTarget("tok2", "https://acme.slack.com/archives/C00000001", resolve, read);
+    expect(calls).toEqual([]);
+  });
+
+  test("readTarget: @alice is another DM for another person of the same workspace", async () => {
+    cacheMod.setCacheEnabled(true);
+    const read = async (id: string) => id;
+    await readTarget("tok", "@alice", async () => "D_MINE", read);
+    behaviour.userId = "U_OTHER";
+    try {
+      expect((await readTarget("tok-other", "@alice", async () => "D_THEIRS", read)).value).toBe("D_THEIRS");
+    } finally {
+      behaviour.userId = "U_ME";
+    }
+    expect((await readTarget("tok", "@alice", async () => "D_NEW", read)).value).toBe("D_MINE");
+  });
+
+  test("readTarget: a cached conversation Slack no longer finds is looked up again; other errors are not", async () => {
+    cacheMod.setCacheEnabled(true);
+    let current = "C_OLD";
+    const resolve = async () => current;
+    const read = async (id: string) => {
+      if (id !== current) throw new Error(`Slack error on conversations.history?channel=${id}&limit=20: channel_not_found`);
+      return id;
+    };
+    await readTarget("tok", "#deploy", resolve, read);
+    current = "C_NEW";
+    expect((await readTarget("tok", "#deploy", resolve, read)).channelId).toBe("C_NEW");
+    expect((await readTarget("tok", "#deploy", async () => "never", read)).channelId).toBe("C_NEW");
+    await expect(readTarget("tok", "#deploy", async () => "never", async () => { throw new Error("no answer"); })).rejects.toThrow("no answer");
+  });
+
+  test("warmNames: one lookup for all, both names kept, and nothing asked the second time", async () => {
+    cacheMod.setCacheEnabled(true);
+    const asked: string[][] = [];
+    const lookup = async (_t: string, ids: string[]) => {
+      asked.push(ids);
+      return new Map(ids.filter((id) => id !== "U_LATER").map((id): [string, [string, string] | null] => [id, id === "U_GONE" ? null : [`Name ${id}`, `h_${id}`]]));
+    };
+    const people = { handles: ["U1", "U2", "U1"], names: ["U2", "U3", "U_GONE", "U_LATER"] };
+    const mem = new Map<string, string>();
+    await warmNames("tok", people, mem, lookup);
+    expect(asked).toEqual([["U1", "U2", "U3", "U_GONE", "U_LATER"]]);
+    expect([mem.get("@U1"), mem.get("U2"), mem.get("U3"), mem.get("U_GONE")]).toEqual(["h_U1", "Name U2", "Name U3", "U_GONE"]);
+    // Left out by the lookup (a rate limit): the line that needs it asks itself.
+    expect(mem.has("U_LATER")).toBe(false);
+    cacheMod.resetCacheForTests();
+    const again = new Map<string, string>();
+    await warmNames("tok", { handles: ["U1", "U3"], names: ["U1", "U2", "U_GONE"] }, again, lookup);
+    // Only the raw-ID fallback was not worth keeping.
+    expect(asked[1]).toEqual(["U_GONE"]);
+    expect([again.get("@U1"), again.get("@U3"), again.get("U1")]).toEqual(["h_U1", "h_U3", "Name U1"]);
   });
 
   test("userHandleCached resolves once, then serves from cache", async () => {

@@ -227,6 +227,51 @@ describe("encodeMentions", () => {
   });
 });
 
+describe("encodeMentions — channel members", () => {
+  const LISTED = Array.from({ length: 12 }, (_, i) => ({ id: `U000001${String(i).padStart(2, "0")}`, name: `n${i}` }));
+  const GUESTS = [{ id: "U00000201", name: "guest-a" }, { id: "U00000202", name: "guest-b" }];
+  const base = {
+    "users.list": { ok: true, members: LISTED },
+    "conversations.members": { ok: true, members: [...LISTED, ...GUESTS].map((u) => u.id) },
+    ...Object.fromEntries([...LISTED, ...GUESTS].map((u) => [`users.info__user=${u.id}`, { ok: true, user: u }])),
+  };
+  const encode = async (inline: Record<string, unknown>, text: string) => {
+    const prev = process.env.SLACK_API_BASE;
+    const mock = await startMock({ inline });
+    process.env.SLACK_API_BASE = `${mock.baseUrl}/api`;
+    try {
+      const rep = await encodeMentionsDetailed("xoxp-fake", text, "C00000001");
+      return { rep, asked: mock.requests.filter((r) => r.method === "users.info").map((r) => r.params.user).sort() };
+    } finally {
+      if (prev === undefined) delete process.env.SLACK_API_BASE;
+      else process.env.SLACK_API_BASE = prev;
+      await mock.stop();
+    }
+  };
+
+  test("only the members users.list did not have are looked up", async () => {
+    const guest = await encode(base, "ping @guest-b");
+    expect(guest.rep.text).toBe("ping <@U00000202>");
+    expect(guest.asked).toEqual(["U00000201", "U00000202"]);
+    const nobody = await encode(base, "bump @nosuchpkg/core");
+    expect(nobody.rep.unresolved).toEqual([{ surface: "@nosuchpkg", reason: "no-match" }]);
+    expect(nobody.asked).toEqual(["U00000201", "U00000202"]);
+  });
+
+  test("without users.list every member is looked up, and none is taken for searched", async () => {
+    const r = await encode({ ...base, "users.list": { ok: false, error: "missing_scope" } }, "ping @n3 and @nobody");
+    expect(r.rep.text).toBe("ping <@U00000103> and @nobody");
+    expect(r.rep.unresolved).toEqual([{ surface: "@nobody", reason: "unavailable" }]);
+    expect(r.asked).toHaveLength(14);
+  });
+
+  test("one guest that cannot be read tags nobody from the channel", async () => {
+    const r = await encode({ ...base, "users.info__user=U00000201": { ok: false, error: "user_not_found" } }, "ping @guest-b");
+    expect(r.rep.text).toBe("ping @guest-b");
+    expect(r.rep.unresolved).toEqual([{ surface: "@guest-b", reason: "unavailable" }]);
+  });
+});
+
 describe("encodeMentions — Japanese display names", () => {
   let mock: MockHandle;
 

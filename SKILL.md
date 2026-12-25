@@ -359,7 +359,8 @@ Reason flags stack independently of progress and of each other: ❗ `exclamation
 - Channel/user lookups are cached for 1h in `~/.config/slack-cli/cache.json`, keyed by
   workspace `team_id` (`--no-cache` to bypass). Reaction state and search results are never
   cached; a broken cache is ignored. Message listings read this cache too, behind their
-  in-process map.
+  in-process map; `read`/`thread` also keep their `#name`/`@name` target there, which `send`
+  and other writes never use.
 - Rate limits: `todo` commands catch Slack's 429, wait `Retry-After`, and retry up to 3
   times before failing loudly.
 

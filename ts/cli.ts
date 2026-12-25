@@ -136,8 +136,10 @@ import {
   listScheduledMessages,
   deleteScheduledMessage,
   uploadFile,
+  userInfoNames,
   userInfoPair,
   userName,
+  usersInfoMany,
   getPath,
   type Json,
   savedAdd,
@@ -152,12 +154,14 @@ import { isDone, messagePermalink, parseSavedItems, sortTodos, TODO_FILTERS, tod
 import {
   buildTodoQuery,
   loadTodoConfig,
+  readTarget,
   resolveChannelCached,
   todoDoctor,
   todoFlag,
   userHandleCached,
   userTzCached,
   todoSet,
+  warmNames,
   withRateLimitRetry,
   DOCTOR_DEFAULT_LIMIT,
   type FlagName,
@@ -169,7 +173,7 @@ import { setCacheEnabled } from "./cache.ts";
 import { escapeArg, unescapeArg } from "./escapes.ts";
 import { attachmentLines, parseAttachments } from "./attachments.ts";
 import { botIntentRefusal, isReadMode, isWriteCommand } from "./botIntent.ts";
-import { dayLabel, encodeMentions, encodeMentionsDetailed, findUntaggedMentions, formatYmdHm, maskSecrets, mentionWarnings, resolveDateMarkup, resolveMentions, type MentionEncodeResult, type UnresolvedMention } from "./format.ts";
+import { dayLabel, encodeMentions, encodeMentionsDetailed, findUntaggedMentions, formatYmdHm, maskSecrets, mentionIds, mentionWarnings, resolveDateMarkup, resolveMentions, type MentionEncodeResult, type UnresolvedMention } from "./format.ts";
 import { quietHoursNotice } from "./quietHours.ts";
 import { installSyncConsole } from "./stdout.ts";
 import { LockBusyError, PINLOG_MARKER, acquireLock, composeHead, formatJst, headUpdatedAt, isPinlogHead, parsePinlogId, pinlogId, stripPinlogFooter } from "./pinlog.ts";
@@ -287,6 +291,37 @@ function isoToSlackTs(iso: string): string {
 
 function parseInputTs(s: string): string {
   return /^\d{4}-\d{2}-\d{2}T/.test(s) ? isoToSlackTs(s) : s;
+}
+
+/** Look up everybody `msgs` will name, together, before the first line is
+ *  printed: one users.info after another is a round trip per person. `token`
+ *  and `cookie` are the ones the lines are then formatted with. */
+async function warmPeople(
+  token: string,
+  people: { handles: string[]; names: string[] },
+  cache: Map<string, string>,
+  cookie?: string,
+): Promise<void> {
+  await warmNames(token, people, cache, async (t, ids, c) => {
+    const answers = await usersInfoMany(t, ids, c);
+    return new Map([...answers].map(([id, a]) => [id, a === null ? null : userInfoNames(a, id)]));
+  }, cookie);
+}
+
+/** Whom formatMsgLine names for `msgs`: the handles of the authors (and of
+ *  the other side of a DM a search match is in), the display names of the
+ *  people mentioned. */
+function peopleIn(msgs: Record<string, Json>[]): { handles: string[]; names: string[] } {
+  const handles: string[] = [];
+  const names: string[] = [];
+  for (const m of msgs) {
+    const ch = asRecord(m.channel);
+    if (ch.is_im === true && typeof ch.name === "string" && ch.name.startsWith("U")) handles.push(ch.name);
+    if (typeof m.user === "string") handles.push(m.user);
+    if (typeof m.text === "string") names.push(...mentionIds(m.text));
+    for (const a of parseAttachments(m)) names.push(...mentionIds(a.text));
+  }
+  return { handles, names };
 }
 
 // Format one message line: `[ts]  @handle  text` (UTC). Pass chLabel (e.g. "#general") for search.
@@ -439,9 +474,8 @@ async function filterUnreplied(
 // --- msgs <target> — channel/DM history with timestamps ---
 async function cmdMsgsTarget(token: string, target: string, limit: number, format: "text" | "jsonl" = "text", unreplied = false, cookie?: string): Promise<void> {
   const parsed = parseSlackPermalink(target);
-  const channelId = await resolveChannel(token, target, cookie);
   const cache = new Map<string, string>();
-  const fetchMsgs = async (): Promise<Record<string, Json>[]> => {
+  const fetchMsgs = async (channelId: string): Promise<Record<string, Json>[]> => {
     if (parsed?.threadTs) {
       const resp = (await replies(token, channelId, parsed.threadTs, limit, cookie)) as Record<string, Json>;
       return asArray(resp.messages).map(asRecord);
@@ -449,7 +483,8 @@ async function cmdMsgsTarget(token: string, target: string, limit: number, forma
     const hist = (await history(token, channelId, limit, undefined, undefined, cookie)) as Record<string, Json>;
     return asArray(hist.messages).map(asRecord).reverse();
   };
-  let msgs = await fetchMsgs();
+  const { channelId, value } = await readTarget(token, target, resolveChannel, fetchMsgs, cookie);
+  let msgs = value;
   if (unreplied) {
     const { userId } = await authTest(token, cookie);
     msgs = await filterUnreplied(token, channelId, msgs, userId, cookie);
@@ -458,6 +493,7 @@ async function cmdMsgsTarget(token: string, target: string, limit: number, forma
     for (const m of msgs) console.log(JSON.stringify(slimMsg(m)));
     return;
   }
+  await warmPeople(token, peopleIn(msgs), cache, cookie);
   for (const m of msgs) {
     console.log(await formatMsgLine(token, m, cache, undefined, cookie));
   }
@@ -489,11 +525,10 @@ async function wholeThread(token: string, channelId: string, ts: string, cookie?
 }
 
 async function cmdThread(token: string, target: string, ts: string, limit: number, format: "text" | "jsonl" | "tsv" = "text", cookie?: string, since?: string): Promise<void> {
-  const channelId = await resolveChannel(token, target, cookie);
   const all = since !== undefined || format === "tsv";
-  let msgs = all
+  let { value: msgs } = await readTarget(token, target, resolveChannel, async (channelId) => all
     ? await wholeThread(token, channelId, parseInputTs(ts), cookie)
-    : asArray(((await replies(token, channelId, parseInputTs(ts), limit, cookie)) as Record<string, Json>).messages).map(asRecord);
+    : asArray(((await replies(token, channelId, parseInputTs(ts), limit, cookie)) as Record<string, Json>).messages).map(asRecord), cookie);
   if (since !== undefined) {
     // The same ts forms the thread argument takes (Slack ts or the ISO stamp
     // `read` prints); anything else would compare as NaN and drop every reply.
@@ -510,6 +545,7 @@ async function cmdThread(token: string, target: string, ts: string, limit: numbe
     return;
   }
   const cache = new Map<string, string>();
+  await warmPeople(token, peopleIn(msgs), cache, cookie);
   for (const m of msgs) {
     console.log(await formatMsgLine(token, m, cache, undefined, cookie));
   }
@@ -539,10 +575,13 @@ async function cmdMsgs(token: string): Promise<void> {
       .slice(0, 3)
       .reverse();
     if (msgs.length === 0) continue;
+    const firstLine = (m: Record<string, Json>): string => (typeof m.text === "string" ? m.text : "").split("\n")[0] ?? "";
+    // displayUser names an author by the display name, as a mention is.
+    await warmPeople(token, { handles: [], names: msgs.flatMap((m) => [...(typeof m.user === "string" ? [m.user] : []), ...mentionIds(firstLine(m))]) }, cache);
     console.log(`-- #${name} --------------------------------`);
     for (const m of msgs) {
       const who = await displayUser(token, m, cache);
-      const raw = (typeof m.text === "string" ? m.text : "").split("\n")[0] ?? "";
+      const raw = firstLine(m);
       const text = await resolveMentions(token, raw, cache);
       console.log(`  ${who}: ${text}`);
     }
@@ -563,6 +602,7 @@ async function cmdNews(token: string, limit: number): Promise<void> {
     if (last?.label === label) last.msgs.push(m);
     else groups.push({ label, msgs: [m] });
   }
+  await warmPeople(token, peopleIn(matches), cache);
 
   for (let gi = 0; gi < groups.length; gi++) {
     const { label, msgs } = groups[gi]!;
@@ -675,6 +715,7 @@ async function cmdSearch(token: string, query: string, count: number, json: bool
   }
   const matches = asArray(getPath(resp as Record<string, Json>, ["messages", "matches"])).map(asRecord);
   const cache = new Map<string, string>();
+  await warmPeople(searchToken, peopleIn(matches), cache, searchCookie);
   for (const m of matches) {
     const ch = asRecord(m.channel);
     const isIm = ch.is_im === true;

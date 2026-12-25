@@ -11,7 +11,7 @@ use crate::api::{Api, Fail};
 use crate::cache::Cache;
 use crate::cli;
 use crate::middleware::Ready;
-use crate::msgfmt::Fmt;
+use crate::msgfmt::{people_in, Fmt};
 use crate::yargs::Argv;
 use crate::{js, out};
 use serde_json::{Map, Value};
@@ -123,6 +123,7 @@ pub fn cmd_search(api: &Api, token: &str, query: &str, count: usize, json: bool,
     cli::check_mentions(&matches);
     let mut fmt = Fmt::new(api, cache);
     let cookie = search_cookie.as_deref();
+    fmt.warm(&search_token, people_in(&matches), cookie);
     for m in &matches {
         let label = cli::channel_label(&mut fmt, &search_token, m, cookie);
         let line = fmt.line(&search_token, m, Some(&label), cookie);
