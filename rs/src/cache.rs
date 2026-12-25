@@ -1,6 +1,7 @@
-//! ts/cache.ts: ~/.config/slack-cli/cache.json, user id → handle (and channel
-//! name → id) for an hour, keyed by workspace. Every read and write is
-//! fail-soft, as there.
+//! ts/cache.ts: ~/.config/slack-cli/cache.json, user id → handle and display
+//! name (and channel name → id) for an hour, keyed by workspace. Every read
+//! and write is fail-soft, as there. The `read:…` entries are for listings
+//! only (resolve::read_target): no write may look them up.
 
 use crate::api::{Api, Fail};
 use crate::js;
@@ -26,7 +27,7 @@ struct Store {
 pub enum Kind {
     /// `#name` → channel id.
     Channels,
-    /// user id → handle.
+    /// user id → handle, `name:<user id>` → display name.
     Users,
 }
 
@@ -102,17 +103,31 @@ impl Cache {
 
     /// cacheSet(kind, scope, key, value), then the whole store written back.
     pub fn set(&mut self, kind: Kind, scope: &Value, key: &str, value: Value) {
-        if !self.enabled {
+        self.set_many(kind, scope, vec![(key.to_string(), value)]);
+    }
+
+    /// cacheSetMany: several entries, and one write of the file.
+    pub fn set_many(&mut self, kind: Kind, scope: &Value, new: Vec<(String, Value)>) {
+        if !self.enabled || new.is_empty() || !js::truthy(Some(scope)) {
             return;
         }
-        let Some(k) = scoped(scope, key) else { return };
         let expires = now_ms() + TTL_MS;
         let entries = self.section(kind);
-        match entries.iter_mut().find(|(ek, _)| *ek == k) {
-            Some((_, e)) => *e = Entry { value, expires },
-            None => entries.push((k, Entry { value, expires })),
+        for (key, value) in new {
+            let Some(k) = scoped(scope, &key) else { continue };
+            match entries.iter_mut().find(|(ek, _)| *ek == k) {
+                Some((_, e)) => *e = Entry { value, expires },
+                None => entries.push((k, Entry { value, expires })),
+            }
         }
         self.persist();
+    }
+
+    /// cacheDrop(kind, scope, key).
+    pub fn forget(&mut self, kind: Kind, scope: &Value, key: &str) {
+        if let (true, Some(k)) = (self.enabled, scoped(scope, key)) {
+            self.section(kind).retain(|(ek, _)| *ek != k);
+        }
     }
 
     /// cacheGet("users", …).
@@ -125,8 +140,12 @@ impl Cache {
         self.set(Kind::Users, scope, key, value)
     }
 
-    fn persist(&self) {
-        let Some(store) = &self.mem else { return };
+    fn persist(&mut self) {
+        let Some(store) = &mut self.mem else { return };
+        // Expired entries go here, or the file would keep everybody ever listed.
+        let now = now_ms();
+        store.channels.retain(|(_, e)| !(e.expires <= now));
+        store.users.retain(|(_, e)| !(e.expires <= now));
         let section = |entries: &[(String, Entry)]| {
             let mut m = Map::new();
             for (k, e) in entries {

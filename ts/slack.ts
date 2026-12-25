@@ -235,12 +235,14 @@ function postSession(token: string, method: string, params: Record<string, strin
 // three times, auth.test twice and users.info five times, one after another, at
 // ~200 ms each). The CLI turns this on for its own process; the answers are
 // kept for a minute, so a long-running watcher still sees renames and joins.
-const READ_CACHE_METHODS = new Set(["auth.test", "conversations.info", "users.info"]);
+// users.list is one of them: `send` reads the whole directory for the
+// @mentions and again for the untagged-name check, page by page.
+const READ_CACHE_METHODS = new Set(["auth.test", "conversations.info", "users.info", "users.list"]);
 const READ_CACHE_MS = 60_000;
 let readCacheOn = false;
 const readCache = new Map<string, { at: number; value: Promise<Json> }>();
 
-/** Reuse auth.test / conversations.info / users.info answers within this process. */
+/** Reuse auth.test / conversations.info / users.info / users.list answers within this process. */
 export function enableReadCache(on = true): void {
   readCacheOn = on;
   readCache.clear();
@@ -274,6 +276,35 @@ export function timing(method: string, status: number | string, ms: number): voi
 function get(token: string, method: string, params: Record<string, string>, cookie?: string): Promise<Json> {
   const qs = new URLSearchParams(params).toString();
   return cachedGet(readCacheKey(token, method, qs, cookie), method, () => call(token, `${method}?${qs}`, { method: "GET" }, cookie));
+}
+
+/** How many users.info requests usersInfoMany keeps in flight. */
+const USERS_INFO_POOL = 8;
+
+/** users.info for several people, side by side: each answer by user id, or
+ *  null where Slack says there is no such user. Best effort: no request waits
+ *  out a rate limit, and after the first 429 (or any other failure) no more
+ *  are started. An id left out of the result is the caller's to look up on
+ *  its own, which waits, retries and reports as it always has. */
+export async function usersInfoMany(token: string, userIds: string[], cookie?: string): Promise<Map<string, Json | null>> {
+  const ids = [...new Set(userIds)];
+  const answers = new Map<string, Json | null>();
+  let next = 0;
+  let stopped = false;
+  const worker = async (): Promise<void> => {
+    while (!stopped && next < ids.length) {
+      const user = ids[next++]!;
+      const qs = new URLSearchParams({ user }).toString();
+      try {
+        answers.set(user, await cachedGet(readCacheKey(token, "users.info", qs, cookie), "users.info", () => callOnce(token, `users.info?${qs}`, { method: "GET" }, cookie)));
+      } catch (e) {
+        if (e instanceof Error && /: user_not_(found|visible)$/.test(e.message)) answers.set(user, null);
+        else stopped = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(USERS_INFO_POOL, ids.length) }, worker));
+  return answers;
 }
 
 function post(token: string, method: string, body: Record<string, Json>, cookie?: string): Promise<Json> {
@@ -1185,6 +1216,20 @@ export async function resolveChannel(token: string, ref: string, cookie?: string
   throw new Error(`channel not found: ${ref}`);
 }
 
+/** What userInfoPair says of a users.info answer. */
+export function userInfoNames(answer: Json, userId: string): [string, string] {
+  const resp = answer as {
+    user?: { profile?: { display_name?: string }; real_name?: string; name?: string };
+  };
+  const display = resp.user?.profile?.display_name;
+  const first =
+    display && display.length > 0
+      ? display
+      : (resp.user?.real_name ?? resp.user?.name ?? userId);
+  const handle = resp.user?.name ?? userId;
+  return [first, handle];
+}
+
 /** Look up both a display label and the `@handle` for a user.
  *  Returns `[display_name || real_name || id, name || id]`. */
 export async function userInfoPair(
@@ -1193,16 +1238,7 @@ export async function userInfoPair(
   cookie?: string,
 ): Promise<[string, string]> {
   try {
-    const resp = (await get(token, "users.info", { user: userId }, cookie)) as {
-      user?: { profile?: { display_name?: string }; real_name?: string; name?: string };
-    };
-    const display = resp.user?.profile?.display_name;
-    const first =
-      display && display.length > 0
-        ? display
-        : (resp.user?.real_name ?? resp.user?.name ?? userId);
-    const handle = resp.user?.name ?? userId;
-    return [first, handle];
+    return userInfoNames(await get(token, "users.info", { user: userId }, cookie), userId);
   } catch {
     return [userId, userId];
   }

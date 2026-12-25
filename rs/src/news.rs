@@ -10,7 +10,7 @@ use crate::api::Api;
 use crate::cache::Cache;
 use crate::cli;
 use crate::config::HandBack;
-use crate::msgfmt::Fmt;
+use crate::msgfmt::{people_in, Fmt};
 use crate::middleware::Ready;
 use crate::yargs::Argv;
 use crate::{js, out, tz};
@@ -65,6 +65,7 @@ pub fn run(ready: &Ready, argv: &Argv) -> ! {
         }
     }
     let mut fmt = Fmt::new(&api, Cache::new(cfg.home().join(".config").join("slack-cli").join("cache.json")));
+    fmt.warm(&token, people_in(&matches), None);
     for (gi, (label, msgs)) in groups.iter().enumerate() {
         if gi > 0 {
             out::out("");

@@ -4,7 +4,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "./harness.ts";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1902,5 +1902,42 @@ describe("send lookup performance", () => {
   test("timing stays off by default", async () => {
     const r = await run(["send", "C00000001", "a new message"], { env: { SLACK_TERM_TIMING: "0" } });
     expect(r.stderr).not.toContain("slack-hub timing:");
+  });
+});
+
+// A listing may use a name's cached conversation for an hour; a message may not:
+// in that hour the name can have moved to another channel or person.
+describe("send never takes its destination from the lookup cache", () => {
+  test.each([["#channel-01", "C00000001"], ["@bob", "D00000002"]])("%s is resolved live, preview and post", async (target, channel) => {
+    const home = mkdtempSync(join(tmpdir(), "slack-send-cache-"));
+    const m = await startMock({
+      inline: {
+        ...fixtures,
+        "users.list": { ok: true, members: [{ id: "U00000002", name: "bob" }] },
+        "conversations.list__limit=200&types=im": { ok: true, channels: [{ id: "D00000002", user: "U00000002", is_im: true }] },
+        "conversations.history": { ok: true, messages: [] },
+      },
+    });
+    try {
+      const stale = (value: string) => ({ value, expires: Date.now() + 3_000_000 });
+      mkdirSync(join(home, ".config", "slack-cli"), { recursive: true });
+      writeFileSync(join(home, ".config", "slack-cli", "cache.json"), JSON.stringify({
+        channels: { [`T00000001\tread:U00000001:${target}`]: stale("C00000099"), [`T00000001\t${target}`]: stale("C00000099") }, users: {},
+      }));
+      const opts = { env: { HOME: home }, baseUrl: m.baseUrl };
+      // The listing does take it.
+      await run(["read", target, "--json"], opts);
+      expect(m.requests.filter((r) => r.method === "conversations.history").map((r) => r.params.channel)).toEqual(["C00000099"]);
+      m.requests.length = 0;
+      const preview = await run(["send", target, "hello"], opts);
+      const code = /--code=([0-9a-f]+)/.exec(preview.stderr)?.[1];
+      expect(code).toBeDefined();
+      await run(["send", target, "hello", `--code=${code}`], opts);
+      expect(m.requests.filter((r) => r.method === "chat.postMessage").map((r) => (JSON.parse(r.body) as { channel: string }).channel)).toEqual([channel]);
+      expect(JSON.stringify(m.requests.map((r) => [r.params, r.body]))).not.toContain("C00000099");
+    } finally {
+      await m.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

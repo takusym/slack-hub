@@ -4,10 +4,10 @@
 //! and forwarded messages (ts/attachments.ts).
 
 use crate::api::{Api, Fail};
-use crate::cache::{Cache, Lookups};
+use crate::cache::{Cache, Kind, Lookups};
 use crate::{js, writers};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub struct Fmt<'a> {
     api: &'a Api<'a>,
@@ -296,6 +296,54 @@ fn has_length(v: &Value) -> bool {
     }
 }
 
+/// ts/slack.ts userInfoNames, the handle: `user.name ?? id`.
+fn handle_in(resp: &Value, uid: &str) -> Value {
+    js::coalesce(js::get(js::get(Some(resp), "user"), "name"), None).cloned().unwrap_or_else(|| s(uid))
+}
+
+/// ts/slack.ts userInfoNames, the name: display name, else real name, else
+/// handle, else the id.
+fn name_in(resp: &Value, uid: &str) -> Value {
+    let user = js::get(Some(resp), "user");
+    if let Some(d) = js::get(js::get(user, "profile"), "display_name") {
+        if js::truthy(Some(d)) && has_length(d) {
+            return d.clone();
+        }
+    }
+    js::coalesce(js::coalesce(js::get(user, "real_name"), js::get(user, "name")), None).cloned().unwrap_or_else(|| s(uid))
+}
+
+/// `[...new Set(ids)]`.
+fn unique(ids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(id.clone())).collect()
+}
+
+/// Whom a page names: user ids shown by handle, and by display name.
+#[derive(Default)]
+pub struct People {
+    pub handles: Vec<String>,
+    pub names: Vec<String>,
+}
+
+/// ts/cli.ts peopleIn: the handles of the authors (and of the other side of a
+/// DM a search match is in), the display names of the people mentioned.
+pub fn people_in(msgs: &[Value]) -> People {
+    let mut p = People::default();
+    for m in msgs {
+        let ch = js::get(Some(m), "channel");
+        if js::get(ch, "is_im") == Some(&Value::Bool(true)) {
+            p.handles.extend(js::get(ch, "name").and_then(Value::as_str).filter(|n| n.starts_with('U')).map(str::to_string));
+        }
+        p.handles.extend(js::get(Some(m), "user").and_then(Value::as_str).map(str::to_string));
+        p.names.extend(js::get(Some(m), "text").and_then(Value::as_str).map(mention_ids).unwrap_or_default());
+        for a in parse_attachments(m) {
+            p.names.extend(mention_ids(&a.text));
+        }
+    }
+    p
+}
+
 impl<'a> Fmt<'a> {
     pub fn new(api: &'a Api<'a>, cache: Cache) -> Fmt<'a> {
         Fmt { api, lookups: Lookups::new(cache), mem: HashMap::new() }
@@ -308,22 +356,56 @@ impl<'a> Fmt<'a> {
     /// ts/slack.ts userInfoPair, the handle half: `user.name ?? id`, the id on
     /// any failure.
     pub fn user_handle(&self, token: &str, uid: &str, cookie: Option<&str>) -> Value {
-        match self.users_info(token, uid, cookie) {
-            Ok(resp) => js::coalesce(js::get(js::get(Some(&resp), "user"), "name"), None).cloned().unwrap_or_else(|| s(uid)),
-            Err(_) => s(uid),
-        }
+        self.users_info(token, uid, cookie).map_or_else(|_| s(uid), |resp| handle_in(&resp, uid))
     }
 
     /// ts/slack.ts userName: display name, else real name, else handle, else the id.
     fn user_name(&self, token: &str, uid: &str, cookie: Option<&str>) -> Value {
-        let Ok(resp) = self.users_info(token, uid, cookie) else { return s(uid) };
-        let user = js::get(Some(&resp), "user");
-        if let Some(d) = js::get(js::get(user, "profile"), "display_name") {
-            if js::truthy(Some(d)) && has_length(d) {
-                return d.clone();
+        self.users_info(token, uid, cookie).map_or_else(|_| s(uid), |resp| name_in(&resp, uid))
+    }
+
+    /// ts/cli.ts warmPeople (ts/todo.ts warmNames): fills the Map for
+    /// everybody a page is about to name — cache.json, then one users.info
+    /// each for the rest, side by side, and one write of cache.json. Who is
+    /// left out (the pool stops at the first rate limit or failure) is looked
+    /// up by the line that needs it, which waits and reports as ever.
+    pub fn warm(&mut self, token: &str, people: People, cookie: Option<&str>) {
+        let handles: Vec<String> = unique(people.handles).into_iter().filter(|id| !self.mem.contains_key(&format!("@{id}"))).collect();
+        let names: Vec<String> = unique(people.names).into_iter().filter(|id| !self.mem.contains_key(id)).collect();
+        if handles.is_empty() && names.is_empty() {
+            return;
+        }
+        let scope = self.lookups.cache_scope(self.api, token, cookie);
+        let mut ids = Vec::new();
+        for (wanted, cache_prefix, mem_prefix) in [(handles, "", "@"), (names, "name:", "")] {
+            for id in wanted {
+                match self.lookups.cache.get_user(&scope, &format!("{cache_prefix}{id}")).filter(|h| !h.is_empty()) {
+                    Some(hit) => {
+                        self.mem.insert(format!("{mem_prefix}{id}"), s(&hit));
+                    }
+                    None => ids.push(id),
+                }
             }
         }
-        js::coalesce(js::coalesce(js::get(user, "real_name"), js::get(user, "name")), None).cloned().unwrap_or_else(|| s(uid))
+        let ids = unique(ids);
+        if ids.is_empty() {
+            return;
+        }
+        let found = self.api.users_info_many(token, &ids, cookie);
+        let mut entries = Vec::new();
+        for id in &ids {
+            let Some(answer) = found.get(id) else { continue };
+            let (name, handle) = answer.as_ref().map_or_else(|| (s(id), s(id)), |a| (name_in(a, id), handle_in(a, id)));
+            self.mem.entry(format!("@{id}")).or_insert_with(|| handle.clone());
+            self.mem.entry(id.clone()).or_insert_with(|| name.clone());
+            // As in user_handle_cached: the raw-id fallback is not worth keeping.
+            for (key, v) in [(id.clone(), handle), (format!("name:{id}"), name)] {
+                if js::truthy(Some(&v)) && !js::strict_eq(Some(&v), Some(&s(id))) {
+                    entries.push((key, v));
+                }
+            }
+        }
+        self.lookups.cache.set_many(Kind::Users, &scope, entries);
     }
 
     /// ts/todo.ts userHandleCached: cache.json, then users.info.

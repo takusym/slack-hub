@@ -88,6 +88,11 @@ const GATE: Case[] = [
   { name: "gate: a top-level message to #general", args: ["send", "#general", "hello there"], fixtures: BASE, check: all(exits(1), has("stdout", "  → #general (C00000001) — NEW top-level message"), has("stderr", "Rerun with --code="), notPosted) },
   { name: "gate: a wrong code", args: ["send", "#general", "hello", "--code", "zzzz"], fixtures: BASE, check: all(exits(1), has("stderr", "Code mismatch (got zzzz, expected ")) },
   { name: "gate: the channel name, case-insensitively", args: ["send", "#GENERAL", "x"], fixtures: BASE, check: has("stdout", "(C00000001)") },
+  {
+    name: "gate: a name goes to the channel it is now, whatever a listing cached", args: ["send", "#general", "x"], fixtures: BASE,
+    files: { ".config/slack-cli/cache.json": JSON.stringify({ channels: { [`T00000001\tread:${ME}:#general`]: { value: "C00000002", expires: 99999999999999 }, "T00000001\t#general": { value: "C00000002", expires: 99999999999999 } }, users: {} }) },
+    check: all(has("stdout", "  → #general (C00000001) — NEW"), (o) => expect(JSON.stringify(o.requests)).not.toContain("C00000002")),
+  },
   { name: "gate: --channel-id, a target that is only a label", args: ["send", "#whatever", "hi", "--channel-id", "C00000001"], fixtures: BASE, check: all(exits(1), has("stdout", "#whatever (C00000001)")) },
   { name: "gate: a raw channel id is named from conversations.info", args: ["send", "C00000001", "hi"], fixtures: { ...BASE, "conversations.info__channel=C00000001": { ok: true, channel: { id: "C00000001", name: "general" } } }, check: has("stdout", "#general (C00000001)") },
   { name: "gate: a channel id the info cannot name", args: ["send", "C00000001", "hi"], fixtures: BASE, check: has("stdout", "  → C00000001 — NEW") },

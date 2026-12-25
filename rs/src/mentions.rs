@@ -14,6 +14,7 @@ use crate::guards::to_lower;
 use crate::js;
 use crate::jsre::{utf16, Re};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 const NAME_CHARS: &str = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}A-Za-z0-9";
 
@@ -282,9 +283,12 @@ pub fn encode_mentions_detailed(api: &Api, token: &str, text: &str, channel_id: 
         Ok(())
     };
 
+    let mut listed: HashSet<String> = HashSet::new();
     let ws_ok = match list_users(api, token, cookie) {
         Ok(members) => {
-            resolve_against(&mut res, &records(&members))?;
+            let members = records(&members);
+            resolve_against(&mut res, &members)?;
+            listed.extend(members.iter().filter_map(|u| str_field(u, "id").map(str::to_string)));
             true
         }
         Err(_) => false,
@@ -298,9 +302,21 @@ pub fn encode_mentions_detailed(api: &Api, token: &str, text: &str, channel_id: 
         channel_attempted = true;
         let infos = (|| -> Result<Vec<Map<String, Value>>, Fail> {
             let mut infos = Vec::new();
-            for member in list_conversation_members(api, token, ch, cookie)? {
-                let uid = js::to_string(Some(&member));
-                let info = api.get(token, "users.info", &[("user", &uid)], cookie)?;
+            // A member users.list had was compared above and matched no
+            // pending token: only the others (Slack Connect guests) are
+            // looked up; with no list, that is every member.
+            let members: Vec<(String, Value)> = list_conversation_members(api, token, ch, cookie)?
+                .into_iter()
+                .filter(|m| !m.as_str().is_some_and(|id| listed.contains(id)))
+                .map(|m| (js::to_string(Some(&m)), m))
+                .collect();
+            let uids: Vec<String> = members.iter().map(|(uid, _)| uid.clone()).collect();
+            let mut answers = api.users_info_many(token, &uids, cookie);
+            for (uid, member) in members {
+                let info = match answers.remove(&uid).flatten() {
+                    Some(info) => info,
+                    None => api.get(token, "users.info", &[("user", &uid)], cookie)?,
+                };
                 let mut user = info.get("user").and_then(Value::as_object).cloned().unwrap_or_default();
                 if !user.get("id").is_some_and(Value::is_string) {
                     user.insert("id".into(), member);

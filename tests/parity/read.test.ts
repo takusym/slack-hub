@@ -47,6 +47,15 @@ const WORLD: InlineFixtures = {
   "conversations.history": { ok: true, messages: HISTORY },
   "conversations.replies": { ok: true, messages: [{ type: "message", user: "U00000001", ts: "1699999999.000001", text: "parent", reply_count: 1 }, { type: "message", user: "U00000002", ts: "1700000001.000200", text: "a reply", thread_ts: "1699999999.000001" }] },
 };
+/** A cache.json as an earlier command left it: `channels` (keys as given,
+ *  under Acme) and alice's names. */
+const CACHED = (channels: Record<string, string>): string => {
+  const entry = (value: string) => ({ value, expires: 99999999999999 });
+  return JSON.stringify({
+    channels: Object.fromEntries(Object.entries(channels).map(([key, id]) => [`T00000001\t${key}`, entry(id)])),
+    users: { "T00000001\tU00000001": entry("alice"), "T00000001\tname:U00000001": entry("Alice Cached") },
+  });
+};
 const histParams = (channel: string, limit = "20") => (o: Outcome) => expect(paramsOf("conversations.history")(o)).toEqual([{ channel, limit }]);
 
 // JSON a JS object literal cannot spell: `1.0`, integers past 2^53, -0,
@@ -119,6 +128,33 @@ const READ: Case[] = [
   { name: "read: rate limited past the budget", args: ["read", "C00000001"], env: { SLACK_RATELIMIT_WAIT_SEC: "0" }, fixtures: { "conversations.history": { __status: 429, __retryAfter: 3, ok: false } }, check: has("stderr", "retry after 3s") },
   { name: "read: an author's users.info is not JSON", args: ["read", "C00000001", "-n", "3"], fixtures: { ...WORLD, "users.info__user=U00000001": NOT_JSON } },
   { name: "read: the lookup cache", args: ["read", "C00000001"], fixtures: WORLD, files: { ".config/slack-cli/cache.json": JSON.stringify({ channels: {}, users: { "T00000001\tU00000001": { value: "alice-cached", expires: 99999999999999 } } }) } },
+  {
+    name: "read: names and target from the lookup cache: nobody and nothing is looked up again", args: ["read", "#general"],
+    fixtures: { ...WORLD, "conversations.history": { ok: true, messages: [{ user: "U00000001", ts: "1700000000.000100", text: "note to <@U00000001>" }] } },
+    files: { ".config/slack-cli/cache.json": CACHED({ "read:U00000009:#general": "C00000001" }) },
+    check: all(exits(0), histParams("C00000001"), requested("conversations.list", 0), requested("users.info", 0), has("stdout", "Alice Cached")),
+  },
+  {
+    name: "read #general: looked up, then cached for listings", args: ["read", "#general", "-n", "3"], fixtures: WORLD,
+    check: (o) => expect(o.files[".config/slack-cli/cache.json"]).toContain('"T00000001\\tread:U00000009:#general": {\n      "value": "C00000001"'),
+  },
+  {
+    name: "read @alice: the DM from the lookup cache", args: ["read", "@alice", "--json"], fixtures: WORLD,
+    files: { ".config/slack-cli/cache.json": CACHED({ "read:U00000009:@alice": "D00000001" }) },
+    check: all(histParams("D00000001"), requested("users.list", 0), requested("conversations.list", 0)),
+  },
+  {
+    name: "read @alice: another person's cached DM is not mine", args: ["read", "@alice", "--json"], fixtures: WORLD,
+    files: { ".config/slack-cli/cache.json": CACHED({ "read:U00000002:@alice": "D00000002" }) }, check: histParams("D00000001"),
+  },
+  {
+    name: "read #general: a cached channel Slack no longer finds is looked up again", args: ["read", "#general", "--json"],
+    fixtures: { ...WORLD, "conversations.history__channel=C00000404&limit=20": { ok: false, error: "channel_not_found" } },
+    files: { ".config/slack-cli/cache.json": CACHED({ "read:U00000009:#general": "C00000404" }) },
+    check: all(exits(0), (o) => expect(paramsOf("conversations.history")(o).map((p) => p.channel)).toEqual(["C00000404", "C00000001"])),
+  },
+  { name: "read: a person Slack does not know keeps the raw id", args: ["read", "C00000001"], fixtures: { ...WORLD, "users.info__user=U00000001": { ok: false, error: "user_not_found" } } },
+  { name: "read: a rate limit among the names is waited out once", args: ["read", "C00000001"], fixtures: { ...WORLD, "users.info__user=U00000002": { __sequence: [{ __status: 429, __retryAfter: 0, ok: false }, { __status: 429, __retryAfter: 0, ok: false }, { ok: true, user: { id: "U00000002", name: "bob" } }] } }, check: (o) => expect(o.stderr.match(/— waiting/g)?.length).toBe(1) },
   { name: "read: no token", args: ["read", "#general"], env: { SLACK_TOKEN: null }, check: all(exits(1), has("stderr", "No Slack token found")) },
   { name: "read -w: a desktop profile sends its cookie", args: ["read", "#general", "-w", "acme-alice"], env: { SLACK_TOKEN: null }, files: PROFILES_FILE, fixtures: WORLD, check: (o) => expect(o.requests.every((r) => r.cookie === "d=xoxd-shared")).toBe(true) },
   { name: "read: xoxc- with SLACK_COOKIE", args: ["read", "C00000001", "-n", "3"], env: { SLACK_TOKEN: "xoxc-session", SLACK_COOKIE: "xoxd-env" }, fixtures: WORLD },

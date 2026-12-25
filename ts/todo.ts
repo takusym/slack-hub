@@ -57,7 +57,7 @@ import {
   reactionRemove,
   reactionsGet,
 } from "./slack.ts";
-import { cacheGet, cacheSet } from "./cache.ts";
+import { cacheDrop, cacheGet, cacheSet, cacheSetMany } from "./cache.ts";
 
 // ── config ────────────────────────────────────────────────────────────────
 
@@ -298,6 +298,88 @@ export async function resolveChannelCached(
   const id = await withRateLimitRetry("resolveChannel", () => resolve(token, ref, cookie));
   cacheSet("channels", scope, ref, id);
   return id;
+}
+
+/** The key a `read`/`thread` target is cached under, or undefined for one that
+ *  names its conversation by itself (an ID, a permalink) or when auth.test does
+ *  not say who is asking. The asker's own ID is part of it: `@alice` is another
+ *  DM for every person (and bot) of one workspace, and so may a private
+ *  `#name` be. */
+async function readTargetKey(token: string, ref: string, cookie?: string): Promise<{ scope: string; key: string } | undefined> {
+  if (!/^[#@]/.test(ref) || /^#[CDG][A-Z0-9]{8,}$/.test(ref)) return undefined;
+  try {
+    const { userId, teamId } = await identity(token, cookie);
+    return userId && teamId ? { scope: teamId, key: `read:${userId}:${ref}` } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolve a `#name`/`@name` target and `read` it, with the persistent cache in
+ *  front of the lookup. FOR LISTINGS ONLY: within the hour a name can come to
+ *  mean another channel or person, which no error would show — no command
+ *  that writes may look these entries up (`send` resolves its target live).
+ *  A cached conversation Slack no longer finds is looked up again. */
+export async function readTarget<T>(
+  token: string,
+  ref: string,
+  resolve: (token: string, ref: string, cookie?: string) => Promise<string>,
+  read: (channelId: string) => Promise<T>,
+  cookie?: string,
+): Promise<{ channelId: string; value: T }> {
+  const at = await readTargetKey(token, ref, cookie);
+  const hit = at && cacheGet("channels", at.scope, at.key);
+  if (at && hit) {
+    try {
+      return { channelId: hit, value: await read(hit) };
+    } catch (e) {
+      if (!(e instanceof Error) || !e.message.endsWith(": channel_not_found")) throw e;
+      cacheDrop("channels", at.scope, at.key);
+    }
+  }
+  const channelId = await resolve(token, ref, cookie);
+  if (at && channelId) cacheSet("channels", at.scope, at.key, channelId);
+  return { channelId, value: await read(channelId) };
+}
+
+/** Fill `mem` (the listing's in-process Map: "@U…" → handle, "U…" → display
+ *  name) for everybody a page is about to name: cache.json, then one `lookup`
+ *  of the rest together, and one write of cache.json. What `lookup` left out
+ *  (it stops at the first rate limit or failure) stays out of `mem` too, so
+ *  the line that needs it asks on its own, waits and reports as before. */
+export async function warmNames(
+  token: string,
+  people: { handles: string[]; names: string[] },
+  mem: Map<string, string>,
+  lookup: (token: string, userIds: string[], cookie?: string) => Promise<Map<string, [name: string, handle: string] | null>>,
+  cookie?: string,
+): Promise<void> {
+  const handles = [...new Set(people.handles)].filter((id) => !mem.has(`@${id}`));
+  const names = [...new Set(people.names)].filter((id) => !mem.has(id));
+  if (handles.length + names.length === 0) return;
+  const scope = await cacheScope(token, cookie);
+  const fromCache = (key: string, memKey: string): boolean => {
+    const hit = cacheGet("users", scope, key);
+    if (hit) mem.set(memKey, hit);
+    return !hit;
+  };
+  const noHandle = handles.filter((id) => fromCache(id, `@${id}`));
+  const noName = names.filter((id) => fromCache(`name:${id}`, id));
+  const ids = [...new Set([...noHandle, ...noName])];
+  if (ids.length === 0) return;
+  const found = await lookup(token, ids, cookie);
+  const entries: [string, string][] = [];
+  for (const id of ids) {
+    const answer = found.get(id);
+    if (answer === undefined) continue;
+    const [name, handle] = answer ?? [id, id];
+    if (!mem.has(`@${id}`)) mem.set(`@${id}`, handle);
+    if (!mem.has(id)) mem.set(id, name);
+    // As in userHandleCached: the raw-ID fallback is not worth keeping.
+    if (handle && handle !== id) entries.push([id, handle]);
+    if (name && name !== id) entries.push([`name:${id}`, name]);
+  }
+  cacheSetMany("users", scope, entries);
 }
 
 /** userID → handle with the persistent cache in front of it. Callers put their

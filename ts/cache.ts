@@ -1,9 +1,14 @@
 // Persistent, TTL'd lookup cache stored in ~/.config/slack-cli/cache.json.
 //
-// Scope is deliberately tiny — only two mappings that are cheap to re-derive and
+// Scope is deliberately tiny — only mappings that are cheap to re-derive and
 // effectively immutable within an hour:
-//   channels: "#name" -> channel ID
-//   users:    user ID  -> handle
+//   channels: "#name" -> channel ID (the todo commands)
+//             "read:<own user ID>:<#name or @name>" -> conversation ID, for
+//             `read` and `thread` ONLY. A name can move to another channel or
+//             person within the hour; a listing survives that, a message sent
+//             there does not, so no write may ever look these up.
+//   users:    user ID -> handle
+//             "name:<user ID>" -> display name, "tz:<user ID>" -> timezone
 //
 // Never cached (by design, see ts/todo.ts):
 //   - reaction state: it IS the mutable thing todo commands read to decide a
@@ -73,6 +78,11 @@ function load(): CacheFile {
 function persist(store: CacheFile): void {
   if (!enabled) return;
   try {
+    // Expired entries go here, or the file would keep everybody ever listed.
+    const now = _internals.now();
+    for (const kind of ["channels", "users"] as const) {
+      for (const [k, e] of Object.entries(store[kind])) if (e.expires <= now) delete store[kind][k];
+    }
     const path = _internals.path();
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify(store, null, 2) + "\n");
@@ -105,12 +115,22 @@ export function cacheGet(kind: CacheKind, scope: string, key: string): string | 
 }
 
 export function cacheSet(kind: CacheKind, scope: string, key: string, value: string, ttlMs = CACHE_TTL_MS): void {
-  if (!enabled) return;
-  const k = scopedKey(scope, key);
-  if (!k) return;
+  cacheSetMany(kind, scope, [[key, value]], ttlMs);
+}
+
+/** Several entries, and one write of the file. */
+export function cacheSetMany(kind: CacheKind, scope: string, entries: [key: string, value: string][], ttlMs = CACHE_TTL_MS): void {
+  if (!enabled || entries.length === 0 || !scope) return;
   const store = load();
-  store[kind][k] = { value, expires: _internals.now() + ttlMs };
+  const expires = _internals.now() + ttlMs;
+  for (const [key, value] of entries) store[kind][scopedKey(scope, key)!] = { value, expires };
   persist(store);
+}
+
+/** Forget one entry of this process's copy (the next write drops it from the file). */
+export function cacheDrop(kind: CacheKind, scope: string, key: string): void {
+  const k = scopedKey(scope, key);
+  if (enabled && k) delete load()[kind][k];
 }
 
 /** Test hook — forget the in-process copy so the next read re-reads the file. */

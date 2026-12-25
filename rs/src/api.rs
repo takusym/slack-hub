@@ -21,6 +21,8 @@ use reqwest::blocking::Response;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub enum Fail {
@@ -374,8 +376,12 @@ pub struct Api<'a> {
 
 /// ts/slack.ts READ_CACHE_METHODS: the lookups one command repeats (the
 /// gate, the guards, the preview), which ts/cli.ts main() turns the read
-/// cache on for (enableReadCache).
-const READ_CACHE_METHODS: &[&str] = &["auth.test", "conversations.info", "users.info"];
+/// cache on for (enableReadCache). users.list is one of them: `send` reads
+/// the whole directory for the @mentions and again for the untagged-name
+/// check, page by page.
+const READ_CACHE_METHODS: &[&str] = &["auth.test", "conversations.info", "users.info", "users.list"];
+/// ts/slack.ts USERS_INFO_POOL: users.info requests in flight at once.
+const USERS_INFO_POOL: usize = 8;
 /// READ_CACHE_MS: an answer is reused for a minute, so a long-running
 /// watcher still sees renames and joins.
 const READ_CACHE: Duration = Duration::from_secs(60);
@@ -402,8 +408,41 @@ pub fn land_seed() {
 /// ts/slack.ts timing: with SLACK_HUB_TIMING=1, one stderr line per Slack
 /// call (method, status, ms), never the token, the arguments or the answer.
 fn timing(method: &str, status: &str, started: Option<Instant>) {
-    let ms = started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    timing_ms(method, status, started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0));
+}
+
+fn timing_ms(method: &str, status: &str, ms: f64) {
     out::timing(&format!("{method} {status} {}ms", ms.round()));
+}
+
+/// What one users_info_many worker brings back to the main thread (the read
+/// cache and stderr are the main thread's): the id's place, when its request
+/// went out, the HTTP status and milliseconds of an answer, and the lookup.
+struct Looked {
+    i: usize,
+    at: Instant,
+    answered: Option<(String, f64)>,
+    result: Lookup,
+}
+
+enum Lookup {
+    Found(Value),
+    /// Slack says there is no such user.
+    NoSuchUser,
+    /// A 429, no answer, or anything else: the pool stops.
+    Failed,
+}
+
+/// The answer to one users.info of users_info_many.
+fn looked_up(res: Response) -> Lookup {
+    if res.status().as_u16() == 429 {
+        return Lookup::Failed;
+    }
+    match json_body("users.info", res) {
+        Ok(body) if ok(&body) => Lookup::Found(body),
+        Ok(body) if matches!(js::get(Some(&body), "error").and_then(Value::as_str), Some("user_not_found" | "user_not_visible")) => Lookup::NoSuchUser,
+        _ => Lookup::Failed,
+    }
 }
 
 /// `method` without its `?query`.
@@ -450,6 +489,11 @@ impl<'a> Api<'a> {
     /// authScopes: the Authorization header, and the Cookie header when
     /// `cookie` is not empty. `what` names the request in fetchOrSay's error.
     fn send(&self, token: &str, method: &str, what: &str, how: &How, cookie: Option<&str>) -> Result<Response, Fail> {
+        self.request(token, method, what, how, cookie)?.send().map_err(|_| no_answer(what, &format!("{}/{method}", self.base())))
+    }
+
+    /// What `send` sends.
+    fn request(&self, token: &str, method: &str, what: &str, how: &How, cookie: Option<&str>) -> Result<reqwest::blocking::RequestBuilder, Fail> {
         let url = format!("{}/{method}", self.base());
         let mut req = match how {
             How::Get => self.client.get(&url),
@@ -469,7 +513,7 @@ impl<'a> Api<'a> {
         if let Some(c) = cookie.filter(|c| !c.is_empty()) {
             req = req.header("Cookie", header(&format!("d={c}")).ok_or_else(|| no_answer(what, &url))?);
         }
-        req.send().map_err(|_| no_answer(what, &url))
+        Ok(req)
     }
 
     /// `cookie ?? resolveCookie()` for a desktop token, and no cookie for any
@@ -583,7 +627,7 @@ impl<'a> Api<'a> {
     }
 
     /// ts/slack.ts `get`: the params as a query string; auth.test,
-    /// conversations.info and users.info answered from the read cache when
+    /// conversations.info, users.info and users.list answered from the read cache when
     /// this process asked the same within the minute (cachedGet).
     pub fn get(&self, token: &str, method: &str, params: &[(&str, &str)], cookie: Option<&str>) -> Res {
         let query = query_string(params);
@@ -603,6 +647,76 @@ impl<'a> Api<'a> {
             READS.with(|r| r.borrow_mut().insert(key, (at, value.clone())));
         }
         Ok(value)
+    }
+
+    /// ts/slack.ts usersInfoMany: users.info for several people, side by
+    /// side, through the read cache: each answer by user id, `None` where
+    /// Slack says there is no such user. Best effort: nothing waits out a
+    /// rate limit, and after the first 429 (or any other failure) no more
+    /// requests start; an id left out is the caller's to look up on its own.
+    pub fn users_info_many(&self, token: &str, user_ids: &[String], cookie: Option<&str>) -> HashMap<String, Option<Value>> {
+        let mut answers = HashMap::new();
+        let mut asked: Vec<(&String, String, reqwest::blocking::RequestBuilder)> = Vec::new();
+        for id in user_ids {
+            if answers.contains_key(id) || asked.iter().any(|(a, ..)| *a == id) {
+                continue;
+            }
+            let query = query_string(&[("user", id)]);
+            let key = self.read_key(token, "users.info", &query, cookie);
+            let hit = READS.with(|r| r.borrow().get(&key).filter(|(at, _)| at.elapsed() < READ_CACHE).map(|(_, v)| v.clone()));
+            if let Some(v) = hit {
+                timing("users.info", "cached", None);
+                answers.insert(id.clone(), Some(v));
+                continue;
+            }
+            let full = format!("users.info?{query}");
+            let Ok(req) = self.request(token, &full, &full, &How::Get, self.public_cookie(token, cookie).as_deref()) else { break };
+            asked.push((id, key, req));
+        }
+        let requests: Vec<Mutex<Option<reqwest::blocking::RequestBuilder>>> = asked.iter().map(|(_, _, r)| Mutex::new(r.try_clone())).collect();
+        let next = AtomicUsize::new(0);
+        let stopped = AtomicBool::new(false);
+        let worker = || {
+            let mut done = Vec::new();
+            // The first request of each worker goes out whatever the others
+            // met, as the TypeScript starts them all before any answer.
+            while done.is_empty() || !stopped.load(Ordering::SeqCst) {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(req) = requests.get(i).and_then(|r| r.lock().ok()?.take()) else { break };
+                let at = Instant::now();
+                let (answered, result) = match req.send() {
+                    Ok(res) => (Some((res.status().as_str().to_string(), at.elapsed().as_secs_f64() * 1000.0)), looked_up(res)),
+                    Err(_) => (None, Lookup::Failed),
+                };
+                if matches!(result, Lookup::Failed) {
+                    stopped.store(true, Ordering::SeqCst);
+                }
+                done.push(Looked { i, at, answered, result });
+            }
+            done
+        };
+        let mut looked: Vec<Looked> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..USERS_INFO_POOL.min(requests.len())).map(|_| s.spawn(worker)).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        });
+        looked.sort_by_key(|l| l.i);
+        for l in looked {
+            if let Some((status, ms)) = l.answered {
+                timing_ms("users.info", &status, ms);
+            }
+            let (id, key, _) = &asked[l.i];
+            match l.result {
+                Lookup::Found(v) => {
+                    READS.with(|r| r.borrow_mut().insert(key.clone(), (l.at, v.clone())));
+                    answers.insert((*id).clone(), Some(v));
+                }
+                Lookup::NoSuchUser => {
+                    answers.insert((*id).clone(), None);
+                }
+                Lookup::Failed => {}
+            }
+        }
+        answers
     }
 
     /// ts/slack.ts `post`: `JSON.stringify(body)` as an application/json
@@ -904,6 +1018,37 @@ mod tests {
         assert_eq!(seen[2].header("cookie"), None);
         assert_eq!(seen[3].body, b"token=xoxb-x&channel=C+1%26%3D");
         assert_eq!(seen[4].body, b"token=other&a=1");
+    }
+
+    #[test]
+    fn users_info_many_is_best_effort() {
+        let (base, seen) = server(|r| {
+            if r.line.contains("U_BUSY") {
+                return (429, vec![("retry-after", "30")], "{}");
+            }
+            let body = if r.line.contains("U_GONE") { r#"{"ok":false,"error":"user_not_found"}"# } else { r#"{"ok":true,"user":{"name":"alice"}}"# };
+            (200, vec![], body)
+        });
+        let cfg = config(&base);
+        let api = Api::new(&cfg).ok().unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let many: Vec<String> = (0..20).map(|i| format!("U{i:08}")).collect();
+        let all = api.users_info_many("xoxp-many", &[many.clone(), many.clone()].concat(), None);
+        assert_eq!((all.len(), seen.lock().unwrap().len()), (20, 20));
+        assert!(all.values().all(|a| a.as_ref().is_some_and(|a| a["user"]["name"] == "alice")));
+        // The answers are in the read cache, for a lookup on its own too.
+        api.get("xoxp-many", "users.info", &[("user", "U00000003")], None).ok().unwrap();
+        api.users_info_many("xoxp-many", &many, None);
+        assert_eq!(seen.lock().unwrap().len(), 20);
+        // Someone Slack does not know is an answer; a rate limit is not
+        // waited out, and that id is left out.
+        let some = api.users_info_many("xoxp-many", &ids(&["U_GONE", "U_BUSY"]), None);
+        assert_eq!((some.get("U_GONE"), some.get("U_BUSY")), (Some(&None), None));
+        let busy: Vec<String> = (0..30).map(|i| format!("U_BUSY{i}")).collect();
+        let before = seen.lock().unwrap().len();
+        assert!(api.users_info_many("xoxp-many", &busy, None).is_empty());
+        assert!(seen.lock().unwrap().len() - before <= USERS_INFO_POOL * 2);
+        assert!(api.users_info_many("xoxp-many", &[], None).is_empty());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::channel::{list_conversations, record, sort_desc_by_number};
 use crate::cli;
 use crate::conversations::{history, records, replies};
 use crate::middleware::Ready;
-use crate::msgfmt::{self, Fmt};
+use crate::msgfmt::{self, Fmt, People};
 use crate::thread::{self, Format};
 use crate::yargs::Argv;
 use crate::{js, out, resolve, settings, target, writers};
@@ -91,15 +91,16 @@ fn filter_unreplied(api: &Api, token: &str, channel: &str, msgs: Vec<Value>, sel
 fn cmd_msgs_target(api: &Api, token: &str, target: &str, o: &Opts, cookie: Option<&str>) -> Result<Vec<String>, Fail> {
     let limit = js::num_to_string(o.limit);
     let parsed = target::parse_slack_permalink(target);
-    let channel = resolve::resolve_channel(api, token, target, cookie)?;
-    let mut msgs = match parsed.and_then(|p| p.thread_ts) {
-        Some(thread_ts) => records(&replies(api, token, &channel, &thread_ts, &limit, cookie)?),
+    let thread_ts = parsed.and_then(|p| p.thread_ts);
+    let mut fmt = Fmt::new(api, Cache::new(api.cfg().home().join(".config/slack-cli/cache.json")));
+    let (channel, mut msgs) = resolve::read_target(api, &mut fmt.lookups, token, target, cookie, |channel| match &thread_ts {
+        Some(thread_ts) => Ok(records(&replies(api, token, channel, thread_ts, &limit, cookie)?)),
         None => {
-            let mut m = records(&history(api, token, &channel, &limit, cookie)?);
+            let mut m = records(&history(api, token, channel, &limit, cookie)?);
             m.reverse();
-            m
+            Ok(m)
         }
-    };
+    })?;
     if o.unreplied {
         // ts/slack.ts authTest: `user_id ?? ""`.
         let me = api.get(token, "auth.test", &[], cookie)?;
@@ -110,7 +111,7 @@ fn cmd_msgs_target(api: &Api, token: &str, target: &str, o: &Opts, cookie: Optio
         return Ok(msgs.iter().map(|m| js::stringify(&writers::slim_msg(m))).collect());
     }
     cli::check_mentions(&msgs);
-    let mut fmt = Fmt::new(api, Cache::new(api.cfg().home().join(".config/slack-cli/cache.json")));
+    fmt.warm(token, msgfmt::people_in(&msgs), cookie);
     Ok(msgs.iter().map(|m| fmt.line(token, m, None, cookie)).collect())
 }
 
@@ -145,10 +146,18 @@ fn cmd_msgs(api: &Api, token: &str) -> Result<(), Fail> {
         if msgs.is_empty() {
             continue;
         }
+        let first_line = |m: &Value| js::get(Some(m), "text").and_then(Value::as_str).unwrap_or("").split('\n').next().unwrap_or("").to_string();
+        // display_user names an author by the display name, as a mention is.
+        let mut names = Vec::new();
+        for m in &msgs {
+            names.extend(js::get(Some(m), "user").and_then(Value::as_str).map(str::to_string));
+            names.extend(msgfmt::mention_ids(&first_line(m)));
+        }
+        fmt.warm(token, People { handles: Vec::new(), names }, None);
         out::out_held(&format!("-- #{name} --------------------------------"));
         for m in &msgs {
             let who = fmt.display_user(token, m);
-            let raw = js::get(Some(m), "text").and_then(Value::as_str).unwrap_or("").split('\n').next().unwrap_or("").to_string();
+            let raw = first_line(m);
             if !msgfmt::mentions_safe(&raw) {
                 return Err(Fail::HandBack);
             }
