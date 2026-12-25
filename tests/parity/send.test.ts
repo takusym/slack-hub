@@ -12,13 +12,15 @@
 // with the runner normalising what changes per run (the clock's minute, the
 // pid in the metadata, sent.sqlite as rows).
 import { describe, test, expect } from "../harness.ts";
-import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  STDIN_TEXT_ON_WINDOWS, backOnWindows, caseTest, ENABLED, HERE, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, onATerminal, run, same, user,
+  STDIN_TEXT_ON_WINDOWS, backOnWindows, caseTest, ENABLED, HERE, PROFILES_FILE, ROOT, RS_IMPL, SELF, TS_IMPL, USERS, all, dump, exits, handedBack, has, onATerminal, pkg, run, same, user, WIN,
   type Case, type InlineFixtures, type Outcome, type Route,
 } from "./runner.ts";
+import { startMock } from "../mock.ts";
 import { bunGives } from "./write-text.ts";
 
 const QUIET = { SLACK_QUIET_TZ: "Invalid/Zone", SLACK_HUB_ATTRIBUTION: "off" };
@@ -87,6 +89,7 @@ const THREAD: InlineFixtures = { ...BASE, "conversations.replies": HISTORY(THREA
 const GATE: Case[] = [
   { name: "gate: a top-level message to #general", args: ["send", "#general", "hello there"], fixtures: BASE, check: all(exits(1), has("stdout", "  → #general (C00000001) — NEW top-level message"), has("stderr", "Rerun with --code="), notPosted) },
   { name: "gate: a wrong code", args: ["send", "#general", "hello", "--code", "zzzz"], fixtures: BASE, check: all(exits(1), has("stderr", "Code mismatch (got zzzz, expected ")) },
+  { name: "gate: a wrong code names the last message's author", args: ["send", "#general", "hello", "--code", "zzzz"], fixtures: BASE, check: has("stdout", "  Alice: ship it?\n") },
   { name: "gate: the channel name, case-insensitively", args: ["send", "#GENERAL", "x"], fixtures: BASE, check: has("stdout", "(C00000001)") },
   { name: "gate: --channel-id, a target that is only a label", args: ["send", "#whatever", "hi", "--channel-id", "C00000001"], fixtures: BASE, check: all(exits(1), has("stdout", "#whatever (C00000001)")) },
   { name: "gate: a raw channel id is named from conversations.info", args: ["send", "C00000001", "hi"], fixtures: { ...BASE, "conversations.info__channel=C00000001": { ok: true, channel: { id: "C00000001", name: "general" } } }, check: has("stdout", "#general (C00000001)") },
@@ -131,6 +134,7 @@ function confirmed(title: string, cases: Case[]): void {
 }
 
 const SENT: Case[] = [
+  { name: "sent: the last message's author is not looked up", args: ["send", "#general", "hello"], fixtures: BASE, check: all(posted, (o) => expect(o.requests.some((r) => r.method === "users.info")).toBe(false)) },
   { name: "sent: a top-level message", args: ["send", "#general", "hello"], fixtures: BASE, check: all(exits(0), posted, has("stdout", "✓ Sent: https://acme.slack.com/archives/C00000001/p1700000000000100\n")) },
   { name: "sent: --json", args: ["send", "#general", "hello", "--json"], fixtures: BASE, check: has("stdout", '{"ok":true,"channel":"C00000001","ts":"1700000000.000100","permalink":') },
   { name: "sent: --json in a thread, no permalink", args: ["send", "#general:1700000000.000100", "hello", "--json"], fixtures: { ...THREAD, "chat.getPermalink": { ok: false, error: "nope" } }, check: has("stdout", '{"ok":true,"channel":"C00000001","ts":"1700000000.000100","thread_ts":"1700000000.000100"}\n') },
@@ -371,6 +375,57 @@ onATerminal("parity: send's gate on a terminal", [
   { name: "terminal: a thread of people, each named", args: ["send", "#general:1700000000.000100", "x"], fixtures: { ...BASE, "conversations.replies": HISTORY([{ user: "U00000001", ts: "1700000000.000100", text: "root" }, { user: "U00000002", ts: "1700000001.000100", text: "two" }, { user: "U00000003", ts: "1700000002.000100", text: "" }, { user: "U00000005", ts: "1700000003.000100", text: "four" }]) }, check: all(has("stdout", "@Ca$&rol $$ $` $'"), has("stdout", "@Alice: root — THREAD REPLY")) },
 ].map(q));
 handedBack("parity: send states handed back", HANDED_BACK);
+
+// The binary's own requests, with every answer held a while: the reads before
+// the gate are out together, and the write waits for all of them.
+describe.skipIf(!ENABLED || SELF)("send: the binary's lookups side by side", () => {
+  const HOLD_MS = 400;
+  async function binary(args: string[], fixtures: InlineFixtures, env: Record<string, string> = {}) {
+    const home = mkdtempSync(join(tmpdir(), "slack-send-"));
+    const mock = await startMock({ inline: fixtures, writeDefaults: true, answerDelayMs: HOLD_MS });
+    try {
+      const child = spawn(RS_IMPL.cmd, args, {
+        cwd: home, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...(WIN ? (process.env as Record<string, string>) : {}), PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, SLACK_API_BASE: `${mock.baseUrl}/api`, SLACK_TOKEN: "xoxp-fake", ...QUIET, ...env },
+      });
+      let stdout = "", stderr = "";
+      child.stdout.on("data", (d: Buffer) => { stdout += String(d); });
+      child.stderr.on("data", (d: Buffer) => { stderr += String(d); });
+      const exit = await new Promise((resolve, reject) => { child.on("close", resolve); child.on("error", reject); });
+      return { exit, stdout, stderr, requests: [...mock.requests] };
+    } finally {
+      await mock.stop();
+      rmSync(home, { recursive: true, force: true, maxRetries: 10 });
+    }
+  }
+  const INFO = { "conversations.info": { ok: true, channel: { id: "C00000001", name: "general" } } };
+
+  test("identity, destination and context are out together, and are answered before the post", { timeout: 60_000 }, async () => {
+    const args = ["send", "C00000001", "hello"];
+    const gate = await binary(args, { ...BASE, ...INFO });
+    const first = gate.requests.slice(0, 3);
+    expect(first.map((r) => r.method).sort()).toEqual(["auth.test", "conversations.history", "conversations.info"]);
+    expect(Math.max(...first.map((r) => r.at!))).toBeLessThan(Math.min(...first.map((r) => r.done!)));
+    const code = /--code=(\w+)/.exec(gate.stderr)![1]!;
+    const sent = await binary([...args, `--code=${code}`], { ...BASE, ...INFO });
+    expect(sent.exit).toBe(0);
+    const post = sent.requests.findIndex((r) => r.method === "chat.postMessage");
+    expect(sent.requests.filter((r) => r.method === "chat.postMessage")).toHaveLength(1);
+    expect(sent.requests.slice(0, post).map((r) => r.method)).toContain("conversations.history");
+    expect(Math.max(...sent.requests.slice(0, post).map((r) => r.done!))).toBeLessThanOrEqual(sent.requests[post]!.at!);
+  });
+
+  test("--user-id: an identity only the JavaScript can read is handed back before conversations.open", { timeout: 60_000 }, async () => {
+    const root = pkg();
+    try {
+      const o = await binary(["send", "@alice", "hi", "--user-id", "U00000001"], { ...BASE, "auth.test": { ok: true, user_id: 5 } }, { SLACK_HUB_PACKAGE_ROOT: root });
+      expect(o.stdout).toContain('"handedBack":');
+      expect(o.requests.map((r) => r.method)).toEqual(["auth.test"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 // A hand-back after stdin was read: the binary puts the message back where
 // the JavaScript reads it. The real package answers, so only what it prints

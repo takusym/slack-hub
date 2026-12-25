@@ -1,7 +1,7 @@
 // Exercise the published boundary: a tarball, plain JS imports, and a NodeNext
 // TypeScript consumer. Nothing is installed globally or sent to Slack.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
@@ -42,6 +42,21 @@ console.log("packed SDK imports and health: passed");
   process.stdout.write(run(process.execPath, ["check.mjs"], consumer));
   // Bun imports the same compiled entries, independently of Node's module loader.
   process.stdout.write(run("bun", ["check.mjs"], consumer));
+  // The packed CLI redacts what it writes to disk: the bundle finds the rules
+  // the package ships. An outbox entry is a local file; nothing is sent.
+  const home = join(temporary, "home");
+  const outbox = join(home, "work", ".slack-hub");
+  mkdirSync(outbox, { recursive: true });
+  const fakeSecret = ["xoxb", "123456789012", "1234567890123", "AbCdEfGhIjKlMnOpQrStUvWx"].join("-");
+  const added = spawnSync("bun", [join(consumer, "node_modules/slack-hub/dist/cli.js"), "outbox", "add", "C00000001", `hello ${fakeSecret}`],
+    { cwd: join(home, "work"), encoding: "utf8", timeout: 60_000, env: { PATH: process.env.PATH, HOME: home, SLACK_TOKEN: "xoxp-fake", SLACK_HUB_UPDATES: "off", SLACK_API_BASE: "http://127.0.0.1:1/api" } });
+  assert.equal(added.status, 0, added.stderr);
+  const entries = readdirSync(home, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".yml"));
+  assert.equal(entries.length, 1);
+  const entry = readFileSync(join(entries[0].parentPath, entries[0].name), "utf8");
+  assert.match(entry, /hello \[redacted:/);
+  assert.ok(!entry.includes(fakeSecret));
+  console.log("packed CLI redacts: passed");
   writeFileSync(join(consumer, "consumer.mts"), `import SlackHubClient, { type RelayHealth } from "slack-hub/client";
 import SlackHubWorker, { type RelayBackend } from "slack-hub/worker";
 const worker = new SlackHubWorker({ signingSecret: "synthetic-secret", token: "synthetic-token" });

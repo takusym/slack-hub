@@ -13,8 +13,8 @@
 //! for is handed back, with stdin given back if it was read; from the post
 //! on, every failure is reported here, as the TypeScript reports it.
 
-use crate::api::{Api, Fail};
-use crate::attribution::{attribution_enabled, attribution_metadata, capture_attribution};
+use crate::api::{Api, Fail, StartedAuth};
+use crate::attribution::{attribution_enabled, attribution_metadata, capture_attribution, start_attribution};
 use crate::cache::{Cache, Lookups};
 use crate::cli;
 use crate::config::{Config, HandBack};
@@ -27,6 +27,7 @@ use crate::middleware::Ready;
 use crate::yargs::Argv;
 use crate::{escapes, guards, js, newlines, out, resolve, urlguard};
 use serde_json::{json, Map, Value};
+use std::rc::Rc;
 
 /// `--code` as runSend keeps it (only when truthy): a string, or the array
 /// yargs makes of a repeated option, which never equals a code.
@@ -248,33 +249,36 @@ struct Args<'a> {
 /// selfLookup: authScopes for the acting token, at most once; `None` when it
 /// fails (the gate still renders).
 struct SelfLookup {
-    done: Option<Option<SelfId>>,
+    auth: Rc<StartedAuth>,
 }
 
 impl SelfLookup {
     /// `selfPending = getSelf()`: auth.test sent at once, its answer taken in
-    /// as the requests after it go out (`crate::api::land_seed`).
-    fn start(api: &Api, token: &str, cookie: Option<&str>) -> Result<SelfLookup, Stop> {
-        let me = match api.auth_scopes_started(token, cookie) {
-            Ok(a) => Some(SelfId::from_values(&a.user_id, &a.user, &a.bot_id, &a.team).ok_or(Stop::HandBack)?),
-            // selfIdentity: whatever goes wrong is "unknown".
-            Err(_) => None,
-        };
-        Ok(SelfLookup { done: Some(me) })
+    /// as the requests after it are answered (`crate::api::land_seed`).
+    fn start(api: &Api, token: &str, cookie: Option<&str>) -> SelfLookup {
+        SelfLookup { auth: api.auth_scopes_started(token, cookie) }
     }
 
-    fn get(&mut self, api: &Api, token: &str, cookie: Option<&str>) -> Result<Option<SelfId>, Stop> {
-        crate::api::land_seed();
-        if let Some(s) = &self.done {
-            return Ok(s.clone());
+    /// Waits for the answer without taking it in: hands back here if only the
+    /// JavaScript can say who this is.
+    fn settle(&self) -> Result<Option<SelfId>, Stop> {
+        match self.auth.answer() {
+            Ok(a) => Ok(Some(SelfId::from_values(&a.user_id, &a.user, &a.bot_id, &a.team).ok_or(Stop::HandBack)?)),
+            // selfIdentity: whatever goes wrong is "unknown".
+            Err(_) => Ok(None),
         }
-        let me = match api.auth_scopes(token, cookie) {
-            Ok(a) => Some(SelfId::from_values(&a.user_id, &a.user, &a.bot_id, &a.team).ok_or(Stop::HandBack)?),
-            Err(_) => None,
-        };
-        self.done = Some(me.clone());
-        Ok(me)
     }
+
+    fn get(&self) -> Result<Option<SelfId>, Stop> {
+        crate::api::land_seed();
+        self.settle()
+    }
+}
+
+/// Can resolving this target send a write? `--user-id` opens the DM with
+/// conversations.open, and so may `@me`; every other form is only read.
+fn may_open_dm(a: &Args, r: &str) -> bool {
+    a.channel_id.is_none() && (a.user_id.is_some() || r.starts_with('@'))
 }
 
 /// `typeof m[key] === "string" ? m[key] : undefined`.
@@ -349,28 +353,48 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
         out::err(&guards::choice_hint(a.target));
     }
 
+    // Who sent it, found out while the lookups are out: only a send that has
+    // its code gets as far as saying so.
+    let mut attribution = (a.code.is_some() && attribution_enabled(cfg)).then(|| start_attribution(cfg));
+
     // Identity of the token that will post: asked first, answered as the
     // rest goes out (selfPending).
-    let mut me = SelfLookup::start(api, token, cookie)?;
+    let me = SelfLookup::start(api, token, cookie);
+    // conversations.open is a write, and nothing is handed back after one:
+    // where it may come, the identity is settled first.
+    if may_open_dm(a, &place.r#ref) {
+        me.settle()?;
+    }
     let channel_id = if let Some(c) = &a.channel_id {
-        c.clone()
+        Ok(c.clone())
     } else if let Some(u) = &a.user_id {
-        resolve::open_dm(api, token, u, cookie)?
+        resolve::open_dm(api, token, u, cookie)
     } else {
-        resolve::resolve_channel(api, token, &place.r#ref, cookie)?
+        resolve::resolve_channel(api, token, &place.r#ref, cookie)
+    };
+    let channel_id = match channel_id {
+        Ok(c) => c,
+        Err(e) => {
+            // Not left on the wire: the command ends here.
+            me.settle()?;
+            return Err(e.into());
+        }
     };
 
     // Three lookups start together (ts/cli.ts cmdSend): the recipient's
     // conversations.info (a DM), the gate's destination label (without
     // --code; the same conversations.info, or one of a raw channel id), and
     // the context — the thread, or the channel's last message. Whoever waits
-    // for the conversations.info shares its one answer.
+    // for the conversations.info shares its one answer. Both answers are
+    // taken in here, in this order, before anything is decided on them.
     let dm = channel_id.starts_with('D');
-    let info = (dm || (a.code.is_none() && gate::dest_needs_info(&place.r#ref))).then(|| gate::conversation_info(api, token, &channel_id, cookie));
+    let info = (dm || (a.code.is_none() && gate::dest_needs_info(&place.r#ref))).then(|| api.start_get(token, "conversations.info", &[("channel", &channel_id)], cookie));
     let context = match &thread_ts {
-        Some(tt) => api.get(token, "conversations.replies", &[("channel", &channel_id), ("ts", tt), ("limit", "100")], cookie),
-        None => api.get(token, "conversations.history", &[("channel", &channel_id), ("limit", "1")], cookie),
+        Some(tt) => api.start_get(token, "conversations.replies", &[("channel", &channel_id), ("ts", tt), ("limit", "100")], cookie),
+        None => api.start_get(token, "conversations.history", &[("channel", &channel_id), ("limit", "1")], cookie),
     };
+    let info = info.map(|i| api.finish_get(i));
+    let context = api.finish_get(context);
     // What follows the DM's conversations.info: the other member named (the
     // label), then their zone (the clock).
     let dest = a.code.is_none().then(|| gate::dest_label_with(api, token, &channel_id, &place.r#ref, info.as_ref(), cookie));
@@ -379,7 +403,7 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
     let recipient_tz = counterpart.and_then(|other| gate::user_tz(api, &mut lookups, token, &other, cookie));
 
     if !a.as_bot {
-        let self_id = me.get(api, token, cookie)?.map(|s| s.user_id);
+        let self_id = me.get()?.map(|s| s.user_id);
         if dm && info.as_ref().is_some_and(|i| gate::is_self_dm_in(i, self_id.as_deref())) {
             out::err(&guards::self_dm_warning(a.target));
         }
@@ -417,7 +441,9 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
 
     // The preview's context: the thread's messages, or the channel's last one.
     let mut last_text = String::new();
-    let mut last_user = "?".to_string();
+    // Its author, a name or a user id: only the preview says who, so only it
+    // looks the name up.
+    let mut last_author = (None, None);
     let mut thread_msgs: Vec<Value> = Vec::new();
     let (mut last_user_id, mut last_bot_id, mut last_ts) = (None, None, None);
     if thread_ts.is_some() {
@@ -435,11 +461,7 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
         let raw: Vec<Value> = js::array(js::get(Some(&resp), "messages")).iter().map(|m| if m.is_object() { m.clone() } else { json!({}) }).collect();
         let last = raw.iter().find(|m| matches!(js::get(Some(m), "subtype"), None | Some(Value::Null)));
         last_text = str_of(last, "text").unwrap_or_default();
-        last_user = match (str_of(last, "user"), str_of(last, "username")) {
-            (Some(u), _) => gate::user_name(api, token, &u, cookie),
-            (None, Some(n)) => n,
-            _ => "?".into(),
-        };
+        last_author = (str_of(last, "user"), str_of(last, "username"));
         let raw_last = raw.first();
         last_user_id = str_of(raw_last, "user");
         last_bot_id = str_of(raw_last, "bot_id");
@@ -470,7 +492,7 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
     // The unreplied guard: the last message is ours.
     let truthy = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
     if cfg.env.get("SLACK_UNREPLIED_WARN") != Some("0") && truthy(&last_ts) && (truthy(&last_user_id) || truthy(&last_bot_id)) {
-        let s = me.get(api, token, cookie)?;
+        let s = me.get()?;
         let mine = s.as_ref().is_some_and(|s| {
             (truthy(&last_user_id) && !s.user_id.is_empty() && Some(&s.user_id) == last_user_id.as_ref())
                 || (truthy(&last_bot_id) && !s.bot_id.is_empty() && Some(&s.bot_id) == last_bot_id.as_ref())
@@ -497,7 +519,7 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
         }
     }
 
-    let s = me.get(api, token, cookie)?;
+    let s = me.get()?;
     let self_user = s.as_ref().map(|s| s.user_id.clone()).unwrap_or_default();
     let code = gate::safety_code(&[&channel_id, thread_ts.as_deref().unwrap_or(""), &last_text, &message, &self_user]);
 
@@ -520,6 +542,11 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
             lines.push(from);
             lines.push(format!("  → {dest} thread of {parent} — THREAD REPLY"));
         } else {
+            let last_user = match last_author {
+                (Some(u), _) => gate::user_name(api, token, &u, cookie),
+                (None, Some(n)) => n,
+                _ => "?".into(),
+            };
             let head = gate::mask_secrets(last_text.split('\n').next().unwrap_or(""));
             lines.push("--- Last message in channel ------------------".into());
             lines.push(format!("  {last_user}: {}", gate::slice_utf16(&head, 100)));
@@ -535,7 +562,10 @@ fn cmd_send(api: &Api, cfg: &Config, packs: &Packs, token: &str, a: &Args) -> Re
     }
 
     // The post: from here on nothing is handed back.
-    let attribution = attribution_enabled(cfg).then(|| capture_attribution(cfg));
+    let attribution = attribution_enabled(cfg).then(|| match attribution.take() {
+        Some(started) => started.finish(cfg),
+        None => capture_attribution(cfg),
+    });
     let metadata = attribution.as_ref().map(|at| attribution_metadata("send", at));
     out::commit_write("chat.postMessage");
     let ts = post_message(api, token, Post { channel: &channel_id, text: &message, thread_ts: thread_ts.as_deref(), broadcast: a.broadcast, metadata }, cookie)?;

@@ -17,10 +17,13 @@
 
 use crate::config::Config;
 use crate::{js, out};
-use reqwest::blocking::Response;
+use reqwest::blocking::{RequestBuilder, Response};
+use reqwest::header::HeaderMap;
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub enum Fail {
@@ -87,19 +90,95 @@ impl Raw {
     }
 }
 
+/// An answer as it came off the wire. A thread that only waits for one makes
+/// it; everything the answer then means (the timing line, the errors, the
+/// read cache) is worked out on the main thread, whose state that is.
+struct Answer {
+    status: reqwest::StatusCode,
+    headers: HeaderMap,
+    /// The body whole; `None` when it was cut off. Not read for a 429, whose
+    /// body nothing looks at.
+    body: Option<Vec<u8>>,
+    /// How long the headers took, and when they were there.
+    took: Duration,
+    at: Instant,
+}
+
+impl Answer {
+    fn read(res: Response, started: Instant) -> Answer {
+        let (took, at) = (started.elapsed(), Instant::now());
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = if status.as_u16() == 429 { None } else { res.bytes().ok().map(|b| b.to_vec()) };
+        Answer { status, headers, body, took, at }
+    }
+}
+
+/// A request that is out: answered already, or a thread waiting for it.
+enum Wire {
+    Answered(Result<Answer, Fail>),
+    Waiting { thread: JoinHandle<Option<Answer>>, no_answer: Fail },
+}
+
+impl Wire {
+    fn join(self) -> Result<Answer, Fail> {
+        match self {
+            Wire::Answered(r) => r,
+            Wire::Waiting { thread, no_answer } => thread.join().ok().flatten().ok_or(no_answer),
+        }
+    }
+}
+
+/// A `get` that is out and not taken in yet (`Api::start_get`).
+pub struct StartedGet<'t> {
+    token: &'t str,
+    method: &'t str,
+    full: String,
+    cookie: Option<&'t str>,
+    /// Its place in the read cache, for a method that has one.
+    key: Option<String>,
+    started: Instant,
+    state: Started,
+}
+
+enum Started {
+    Cached(Value),
+    Out(Wire),
+}
+
+/// An auth.test that is out (`Api::auth_scopes_started`).
+pub struct StartedAuth {
+    key: String,
+    wire: RefCell<Option<Wire>>,
+    read: OnceCell<Result<(AuthScopes, Value), Fail>>,
+}
+
+impl StartedAuth {
+    fn read(&self) -> &Result<(AuthScopes, Value), Fail> {
+        self.read.get_or_init(|| match self.wire.borrow_mut().take() {
+            Some(w) => read_auth(w.join()),
+            None => Err(Fail::HandBack), // not reached: `read` runs once
+        })
+    }
+
+    /// authScopes' answer, waited for if it is not there yet.
+    pub fn answer(&self) -> Result<&AuthScopes, &Fail> {
+        self.read().as_ref().map(|(a, _)| a)
+    }
+}
+
 /// `res.status === 429`: a RateLimitError with Retry-After (default 60).
-fn rate_limited(res: &Response, method: &str) -> Option<Fail> {
-    if res.status().as_u16() != 429 {
+fn rate_limited(res: &Answer, method: &str) -> Option<Fail> {
+    if res.status.as_u16() != 429 {
         return None;
     }
-    let raw = header_value(res, "retry-after").unwrap_or_else(|| "60".to_string());
+    let raw = header_value(&res.headers, "retry-after").unwrap_or_else(|| "60".to_string());
     let n = js::parse_int(&raw);
     Some(Fail::RateLimit { retry_after: if n.is_nan() { 60.0 } else { n }, method: method.to_string() })
 }
 
 /// `res.headers.get(name)`: every value of the header, joined with ", ".
-fn header_value(res: &Response, name: &str) -> Option<String> {
-    let values = res.headers().get_all(name).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();
+fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let values = headers.get_all(name).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>();
     (!values.is_empty()).then(|| values.join(", "))
 }
 
@@ -119,9 +198,9 @@ fn no_answer(what: &str, url: &str) -> Fail {
 
 /// ts/slack.ts jsonOrSay, where the JavaScript then reads `.ok` of the value:
 /// the body as text (UTF-8, a BOM dropped), then JSON.
-fn json_body(what: &str, res: Response) -> Res {
-    let status = res.status().as_u16();
-    let bytes = res.bytes().map_err(|_| Fail::Error(format!("Slack request failed on {what}: the answer (HTTP {status}) was cut off")))?;
+fn json_body(what: &str, res: Answer) -> Res {
+    let status = res.status.as_u16();
+    let bytes = res.body.ok_or_else(|| Fail::Error(format!("Slack request failed on {what}: the answer (HTTP {status}) was cut off")))?;
     let text = String::from_utf8_lossy(&bytes);
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let body: Value = match serde_json::from_str(text) {
@@ -341,7 +420,7 @@ fn raw(what: &str, url: &str, req: reqwest::blocking::RequestBuilder, body: bool
         return Err(Fail::HandBack);
     }
     let reason = status_text(&res);
-    let encoded = header_value(&res, "content-encoding").is_some_and(|e| !js::trim(&e).eq_ignore_ascii_case("identity"));
+    let encoded = header_value(res.headers(), "content-encoding").is_some_and(|e| !js::trim(&e).eq_ignore_ascii_case("identity"));
     let body = if body { res.bytes().map_err(|_| Fail::HandBack)?.to_vec() } else { Vec::new() };
     Ok(Raw { status, reason, body, encoded })
 }
@@ -385,24 +464,51 @@ thread_local! {
     /// whichever client asks. An answer is kept with the moment its request
     /// went out; a failed one is not kept.
     static READS: RefCell<HashMap<String, (Instant, Value)>> = RefCell::new(HashMap::new());
-    /// An authScopes answer the TypeScript has not taken in yet (see
-    /// `Api::auth_scopes_started`): it reaches the read cache once the next
-    /// request is out, or the answer is waited for.
-    static PENDING_SEED: RefCell<Option<(String, Value)>> = const { RefCell::new(None) };
+    /// An authScopes the TypeScript has not taken in yet (see
+    /// `Api::auth_scopes_started`): its answer reaches the read cache once
+    /// the next request has been answered, or this one is waited for.
+    static PENDING_SEED: RefCell<Option<Rc<StartedAuth>>> = const { RefCell::new(None) };
 }
 
-/// The pending authScopes answer, into the read cache (see
-/// `Api::auth_scopes_started`).
+/// The pending authScopes answer, waited for, into the read cache (see
+/// `Api::auth_scopes_started`). A failed one is not kept.
 pub fn land_seed() {
-    if let Some((key, body)) = PENDING_SEED.with(|p| p.borrow_mut().take()) {
-        READS.with(|r| r.borrow_mut().insert(key, (Instant::now(), body)));
+    if let Some(auth) = PENDING_SEED.with(|p| p.borrow_mut().take()) {
+        if let Ok((_, body)) = auth.read() {
+            READS.with(|r| r.borrow_mut().insert(auth.key.clone(), (Instant::now(), body.clone())));
+        }
     }
+}
+
+/// authScopes' own reading of its answer: the identity, and the body for the
+/// read cache.
+fn read_auth(res: Result<Answer, Fail>) -> Result<(AuthScopes, Value), Fail> {
+    let res = res?;
+    timing("auth.test", res.status.as_str(), Some(res.took));
+    if let Some(e) = rate_limited(&res, "auth.test") {
+        return Err(e);
+    }
+    let header = header_value(&res.headers, "x-oauth-scopes").unwrap_or_default();
+    let body = json_body("auth.test", res)?;
+    if !ok(&body) {
+        return Err(Fail::Error(format!("Slack error on auth.test: {}", slack_error(&body).1)));
+    }
+    let field = |k: &str| js::coalesce(js::get(Some(&body), k), None).cloned().unwrap_or_else(|| Value::String(String::new()));
+    let scopes = AuthScopes {
+        user_id: field("user_id"),
+        user: field("user"),
+        bot_id: field("bot_id"),
+        team: field("team"),
+        url: field("url"),
+        scopes: header.split(',').map(js::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+    };
+    Ok((scopes, body))
 }
 
 /// ts/slack.ts timing: with SLACK_HUB_TIMING=1, one stderr line per Slack
 /// call (method, status, ms), never the token, the arguments or the answer.
-fn timing(method: &str, status: &str, started: Option<Instant>) {
-    let ms = started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+fn timing(method: &str, status: &str, took: Option<Duration>) {
+    let ms = took.map_or(0.0, |t| t.as_secs_f64() * 1000.0);
     out::timing(&format!("{method} {status} {}ms", ms.round()));
 }
 
@@ -449,7 +555,39 @@ impl<'a> Api<'a> {
     /// The request as `fetch` sends it from callOnce, callSessionOnce and
     /// authScopes: the Authorization header, and the Cookie header when
     /// `cookie` is not empty. `what` names the request in fetchOrSay's error.
-    fn send(&self, token: &str, method: &str, what: &str, how: &How, cookie: Option<&str>) -> Result<Response, Fail> {
+    fn send(&self, token: &str, method: &str, what: &str, how: &How, cookie: Option<&str>) -> Result<Answer, Fail> {
+        let started = Instant::now();
+        let (req, url) = self.request(token, method, what, how, cookie)?;
+        let res = req.send().map_err(|_| no_answer(what, &url))?;
+        Ok(Answer::read(res, started))
+    }
+
+    /// `send` for a GET on a thread of its own, so that others go out beside
+    /// it. The thread touches nothing but the connection.
+    fn send_beside(&self, token: &str, method: &str, what: &str, cookie: Option<&str>) -> Wire {
+        let started = Instant::now();
+        let (req, url) = match self.request(token, method, what, &How::Get, cookie) {
+            Ok(r) => r,
+            Err(e) => return Wire::Answered(Err(e)),
+        };
+        let (up, running) = std::sync::mpsc::channel();
+        let wait = move || {
+            let _ = up.send(());
+            req.send().ok().map(|res| Answer::read(res, started))
+        };
+        match std::thread::Builder::new().spawn(wait) {
+            Ok(thread) => {
+                // On its way before the next one is, however busy the machine.
+                let _ = running.recv();
+                Wire::Waiting { thread, no_answer: no_answer(what, &url) }
+            }
+            // No thread to be had: one request after another, as ever.
+            Err(_) => Wire::Answered(self.send(token, method, what, &How::Get, cookie)),
+        }
+    }
+
+    /// The request `send` sends, and its URL.
+    fn request(&self, token: &str, method: &str, what: &str, how: &How, cookie: Option<&str>) -> Result<(RequestBuilder, String), Fail> {
         let url = format!("{}/{method}", self.base());
         let mut req = match how {
             How::Get => self.client.get(&url),
@@ -469,7 +607,7 @@ impl<'a> Api<'a> {
         if let Some(c) = cookie.filter(|c| !c.is_empty()) {
             req = req.header("Cookie", header(&format!("d={c}")).ok_or_else(|| no_answer(what, &url))?);
         }
-        req.send().map_err(|_| no_answer(what, &url))
+        Ok((req, url))
     }
 
     /// `cookie ?? resolveCookie()` for a desktop token, and no cookie for any
@@ -485,11 +623,16 @@ impl<'a> Api<'a> {
     /// ts/slack.ts callOnce; `method` carries `?query` for a GET.
     fn call_once(&self, token: &str, method: &str, how: &How, cookie: Option<&str>) -> Res {
         let cookie = self.public_cookie(token, cookie);
-        let started = Instant::now();
         let res = self.send(token, method, method, how, cookie.as_deref());
+        self.take_in(token, method, cookie.as_deref(), res)
+    }
+
+    /// The second half of callOnce: what the answer to `method` means.
+    /// `cookie` is the one the request went out with.
+    fn take_in(&self, token: &str, method: &str, cookie: Option<&str>, res: Result<Answer, Fail>) -> Res {
         land_seed();
         let res = res?;
-        timing(bare(method), res.status().as_str(), Some(started));
+        timing(bare(method), res.status.as_str(), Some(res.took));
         if let Some(e) = rate_limited(&res, method) {
             return Err(e);
         }
@@ -502,7 +645,7 @@ impl<'a> Api<'a> {
         if is("ratelimited") {
             return Err(Fail::RateLimit { retry_after: 60.0, method: method.to_string() });
         }
-        if is("invalid_auth") && token.starts_with("xoxc-") && cookie.as_deref().is_none_or(str::is_empty) {
+        if is("invalid_auth") && token.starts_with("xoxc-") && cookie.is_none_or(str::is_empty) {
             return Err(Fail::Error(
                 "Desktop app token (xoxc-) needs its session cookie to be accepted by the public Slack API.\nAttach it:  slack auth firefox   (Linux/macOS/Windows)   or   slack auth chrome   (macOS/Linux)\nOr replace the token with an xoxp- user token:\n  slack auth login".into(),
             ));
@@ -527,11 +670,10 @@ impl<'a> Api<'a> {
     /// and the cookie only as given.
     #[allow(dead_code)] // shared infrastructure: no native command uses it yet (P5 onwards will)
     fn call_session_once(&self, token: &str, method: &str, how: &How, cookie: Option<&str>) -> Res {
-        let started = Instant::now();
         let res = self.send(token, method, method, how, cookie);
         land_seed();
         let res = res?;
-        timing(bare(method), res.status().as_str(), Some(started));
+        timing(bare(method), res.status.as_str(), Some(res.took));
         if let Some(e) = rate_limited(&res, method) {
             return Err(e);
         }
@@ -558,8 +700,14 @@ impl<'a> Api<'a> {
     /// ts/slack.ts withRateLimitWait: while `once` is rate limited and the
     /// budget allows, one stderr line, the wait, and again. The test is the
     /// TypeScript's `!(waited + retryAfter > budget)`, so a NaN keeps waiting.
+    fn wait(&self, once: impl FnMut() -> Res) -> Res {
+        self.wait_since(None, once)
+    }
+
+    /// `wait`, where the first answer came at `answered`: a request that went
+    /// out beside another may have been told to wait a while ago.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    fn wait(&self, mut once: impl FnMut() -> Res) -> Res {
+    fn wait_since(&self, mut answered: Option<Instant>, mut once: impl FnMut() -> Res) -> Res {
         let mut waited = 0.0;
         loop {
             match once() {
@@ -568,7 +716,8 @@ impl<'a> Api<'a> {
                     let e = Fail::RateLimit { retry_after, method: m };
                     out::err(&format!("slack: {} — waiting", e.message()));
                     out::commit();
-                    sleep_ms(retry_after * 1000.0);
+                    let gone = answered.take().map_or(0.0, |at| at.elapsed().as_secs_f64() * 1000.0);
+                    sleep_ms(retry_after * 1000.0 - gone);
                 }
                 r => return r,
             }
@@ -586,21 +735,48 @@ impl<'a> Api<'a> {
     /// conversations.info and users.info answered from the read cache when
     /// this process asked the same within the minute (cachedGet).
     pub fn get(&self, token: &str, method: &str, params: &[(&str, &str)], cookie: Option<&str>) -> Res {
+        self.finish_get(self.started_get(token, method, params, cookie, |full, sent| Wire::Answered(self.send(token, full, full, &How::Get, sent))))
+    }
+
+    /// `get` sent and not waited for: others go out beside it. What it
+    /// answers (its stderr lines, its rate-limit wait, its place in the read
+    /// cache) is taken in by `finish_get`, so the caller's order decides.
+    /// For reads only.
+    pub fn start_get<'t>(&self, token: &'t str, method: &'t str, params: &[(&str, &str)], cookie: Option<&'t str>) -> StartedGet<'t> {
+        self.started_get(token, method, params, cookie, |full, sent| self.send_beside(token, full, full, sent))
+    }
+
+    fn started_get<'t>(&self, token: &'t str, method: &'t str, params: &[(&str, &str)], cookie: Option<&'t str>, send: impl FnOnce(&str, Option<&str>) -> Wire) -> StartedGet<'t> {
         let query = query_string(params);
-        let cached = READ_CACHE_METHODS.contains(&method);
-        let key = if cached { self.read_key(token, method, &query, cookie) } else { String::new() };
-        if cached {
-            let hit = READS.with(|r| r.borrow().get(&key).filter(|(at, _)| at.elapsed() < READ_CACHE).map(|(_, v)| v.clone()));
-            if let Some(v) = hit {
-                timing(method, "cached", None);
+        let key = READ_CACHE_METHODS.contains(&method).then(|| self.read_key(token, method, &query, cookie));
+        let hit = key.as_ref().and_then(|key| READS.with(|r| r.borrow().get(key).filter(|(at, _)| at.elapsed() < READ_CACHE).map(|(_, v)| v.clone())));
+        let started = Instant::now();
+        let full = format!("{method}?{query}");
+        let state = match hit {
+            Some(v) => Started::Cached(v),
+            None => Started::Out(send(&full, self.public_cookie(token, cookie).as_deref())),
+        };
+        StartedGet { token, method, full, cookie, key, started, state }
+    }
+
+    /// The answer of a started `get`.
+    pub fn finish_get(&self, g: StartedGet) -> Res {
+        let wire = match g.state {
+            Started::Cached(v) => {
+                timing(g.method, "cached", None);
                 return Ok(v);
             }
-        }
-        let at = Instant::now();
-        let full = format!("{method}?{query}");
-        let value = self.wait(|| self.call_once(token, &full, &How::Get, cookie))?;
-        if cached {
-            READS.with(|r| r.borrow_mut().insert(key, (at, value.clone())));
+            Started::Out(wire) => wire,
+        };
+        let res = wire.join();
+        let answered = res.as_ref().ok().map(|a| a.at);
+        let mut first = Some(res);
+        let value = self.wait_since(answered, || match first.take() {
+            Some(res) => self.take_in(g.token, &g.full, self.public_cookie(g.token, g.cookie).as_deref(), res),
+            None => self.call_once(g.token, &g.full, &How::Get, g.cookie),
+        })?;
+        if let Some(key) = g.key {
+            READS.with(|r| r.borrow_mut().insert(key, (g.started, value.clone())));
         }
         Ok(value)
     }
@@ -667,43 +843,31 @@ impl<'a> Api<'a> {
     /// withRateLimitWait (a 429 is thrown at once), with the scopes from its
     /// `x-oauth-scopes` header.
     pub fn auth_scopes(&self, token: &str, cookie: Option<&str>) -> Result<AuthScopes, Fail> {
-        let r = self.auth_scopes_started(token, cookie);
+        let cookie = self.public_cookie(token, cookie);
+        let res = self.send(token, "auth.test", "auth.test", &How::Get, cookie.as_deref());
         land_seed();
-        r
+        let (scopes, body) = read_auth(res)?;
+        // A later authTest() for the same token is answered from this one.
+        let key = self.read_key(token, "auth.test", "", cookie.as_deref());
+        READS.with(|r| r.borrow_mut().insert(key, (Instant::now(), body)));
+        Ok(scopes)
     }
 
     /// authScopes started and not waited for yet (cmdSend's `selfPending`,
     /// which other requests go out beside): its answer reaches the read
-    /// cache as bun would take it in, once the next request is out (after
-    /// a write's emptying of the cache) or when `land_seed` says it is
-    /// waited for.
-    pub fn auth_scopes_started(&self, token: &str, cookie: Option<&str>) -> Result<AuthScopes, Fail> {
-        let cookie = self.public_cookie(token, cookie);
-        let started = Instant::now();
-        let res = self.send(token, "auth.test", "auth.test", &How::Get, cookie.as_deref());
+    /// cache as bun would take it in, once the next request is answered
+    /// (after a write's emptying of the cache) or when `land_seed` says it
+    /// is waited for.
+    pub fn auth_scopes_started(&self, token: &str, cookie: Option<&str>) -> Rc<StartedAuth> {
         land_seed();
-        let res = res?;
-        timing("auth.test", res.status().as_str(), Some(started));
-        if let Some(e) = rate_limited(&res, "auth.test") {
-            return Err(e);
-        }
-        let header = header_value(&res, "x-oauth-scopes").unwrap_or_default();
-        let body = json_body("auth.test", res)?;
-        if !ok(&body) {
-            return Err(Fail::Error(format!("Slack error on auth.test: {}", slack_error(&body).1)));
-        }
-        // A later authTest() for the same token is answered from this one.
-        let key = self.read_key(token, "auth.test", "", cookie.as_deref());
-        PENDING_SEED.with(|p| *p.borrow_mut() = Some((key, body.clone())));
-        let field = |k: &str| js::coalesce(js::get(Some(&body), k), None).cloned().unwrap_or_else(|| Value::String(String::new()));
-        Ok(AuthScopes {
-            user_id: field("user_id"),
-            user: field("user"),
-            bot_id: field("bot_id"),
-            team: field("team"),
-            url: field("url"),
-            scopes: header.split(',').map(js::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-        })
+        let cookie = self.public_cookie(token, cookie);
+        let auth = Rc::new(StartedAuth {
+            key: self.read_key(token, "auth.test", "", cookie.as_deref()),
+            wire: RefCell::new(Some(self.send_beside(token, "auth.test", "auth.test", cookie.as_deref()))),
+            read: OnceCell::new(),
+        });
+        PENDING_SEED.with(|p| *p.borrow_mut() = Some(Rc::clone(&auth)));
+        auth
     }
 
     /// The client raw_get and raw_post send with: as `client`, but it
@@ -1008,6 +1172,79 @@ mod tests {
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].line, "GET /api/auth.test HTTP/1.1");
         assert_eq!(seen[0].header("content-type"), None);
+    }
+
+    /// The reads of a send go out side by side: with each answer held for
+    /// `HOLD`, three take well under three times as long. What they mean is
+    /// still taken in in the caller's order.
+    #[test]
+    fn started_requests_are_out_together() {
+        const HOLD: Duration = Duration::from_millis(400);
+        let (base, seen) = server(|r| {
+            std::thread::sleep(HOLD);
+            match r.line.as_str() {
+                l if l.contains("auth.test") => (200, vec![], r#"{"ok":true,"user_id":"U1"}"#),
+                l if l.contains("conversations.info") => (200, vec![], r#"{"ok":true,"channel":{"id":"C1"}}"#),
+                _ => (200, vec![], r#"{"ok":false,"error":"not_in_channel"}"#),
+            }
+        });
+        let cfg = config(&base);
+        let api = Api::new(&cfg).ok().unwrap();
+        let t = Instant::now();
+        let auth = api.auth_scopes_started("xoxp-t", None);
+        let info = api.start_get("xoxp-t", "conversations.info", &[("channel", "C1")], None);
+        let context = api.start_get("xoxp-t", "conversations.history", &[("channel", "C1")], None);
+        assert_eq!(api.finish_get(info).ok().unwrap()["channel"]["id"], "C1");
+        assert_eq!(message(api.finish_get(context)), "Slack error on conversations.history?channel=C1: not_in_channel");
+        assert_eq!(auth.answer().ok().unwrap().user_id, json!("U1"));
+        assert!(t.elapsed() < HOLD * 2, "{:?}", t.elapsed());
+        // Both cached lookups are answered without another request.
+        api.get("xoxp-t", "conversations.info", &[("channel", "C1")], None).ok().unwrap();
+        api.get("xoxp-t", "auth.test", &[], None).ok().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// A started auth.test reaches the read cache only with the next answer,
+    /// after a write emptied it; a failed one never does.
+    #[test]
+    fn a_started_auth_lands_after_the_next_request() {
+        let (base, seen) = server(|r| match r.header("authorization").unwrap_or("") {
+            "Bearer xoxp-429" => (429, vec![("retry-after", "7")], r#"{"ok":false}"#),
+            _ => (200, vec![], r#"{"ok":true,"user_id":"U1"}"#),
+        });
+        let cfg = config(&base);
+        let api = Api::new(&cfg).ok().unwrap();
+        api.auth_scopes_started("xoxp-t", None);
+        api.post("xoxp-t", "conversations.open", &json!({}), None).ok().unwrap();
+        api.get("xoxp-t", "auth.test", &[], None).ok().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let failed = api.auth_scopes_started("xoxp-429", None);
+        land_seed();
+        assert!(matches!(failed.answer(), Err(Fail::RateLimit { .. })));
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// Two requests told to wait at the same moment wait once, not twice.
+    #[test]
+    fn a_wait_counts_from_the_answer() {
+        let (base, seen) = server(|r| {
+            static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut told = TOLD.lock().unwrap();
+            if told.contains(&r.line) {
+                return (200, vec![], r#"{"ok":true}"#);
+            }
+            told.push(r.line.clone());
+            (429, vec![("retry-after", "2")], "")
+        });
+        let cfg = config(&base);
+        let api = Api::new(&cfg).ok().unwrap();
+        let t = Instant::now();
+        let a = api.start_get("xoxp-t", "a", &[], None);
+        let b = api.start_get("xoxp-t", "b", &[], None);
+        assert!(api.finish_get(a).is_ok() && api.finish_get(b).is_ok());
+        let took = t.elapsed();
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_millis(3500), "{took:?}");
+        assert_eq!(seen.lock().unwrap().len(), 4);
     }
 
     #[test]
