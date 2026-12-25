@@ -552,6 +552,11 @@ pub fn watch(ready: &Ready, argv: &Argv) -> ! {
 }
 
 fn watch_setup(ready: &Ready, argv: &Argv, api: &Api) -> Result<(Opts, String, Option<String>), Stop> {
+    // `--mention` (ts/watchMention.ts) is not ported, and the error for neither
+    // `--mention` nor a target is ts/cli.ts's to print.
+    if cli::flag(argv, "mention") || cli::opt_str(argv, "target").ok_or(Stop::HandBack)?.is_none() {
+        return Err(Stop::HandBack);
+    }
     let filter = cli::opt_str(argv, "filter").ok_or(Stop::HandBack)?.ok_or(Stop::HandBack)?;
     // An invalid pattern's error is JavaScriptCore's to word.
     let re = grep_regex(&filter, "").map_err(|()| Stop::HandBack)?;

@@ -63,7 +63,7 @@ pub static LEVELS: &[Level] = &[
             Command { key: "drafts", aliases: &[], level: 38, demanded: &[], optional: &[] },
             Command { key: "auth", aliases: &[], level: 12, demanded: &[], optional: &[] },
             Command { key: "relay", aliases: &[], level: 78, demanded: &[], optional: &[] },
-            Command { key: "watch", aliases: &[], level: 109, demanded: &[Positional { names: &["target"], variadic: false }], optional: &[] },
+            Command { key: "watch", aliases: &[], level: 109, demanded: &[], optional: &[Positional { names: &["target"], variadic: false }] },
             Command { key: "stream", aliases: &[], level: 89, demanded: &[], optional: &[] },
             Command { key: "tail", aliases: &[], level: 90, demanded: &[], optional: &[Positional { names: &["target"], variadic: false }] },
             Command { key: "upgrade", aliases: &[], level: 104, demanded: &[], optional: &[] },
@@ -2213,15 +2213,15 @@ pub static LEVELS: &[Level] = &[
     // slack watch
     Level {
         key: "watch",
-        keys: &["version", "workspace", "w", "as-user", "help", "target", "filter", "format", "since", "once"],
+        keys: &["version", "workspace", "w", "as-user", "help", "target", "mention", "filter", "format", "since", "once", "interval", "relay", "outbox", "reconcile", "dms"],
         alias: &[("workspace", &["w"]), ("help", &["h"]), ("target", &[])],
         array: &[],
-        boolean: &["version", "as-user", "help", "once"],
-        string: &["workspace", "w", "target", "filter", "since"],
+        boolean: &["version", "as-user", "help", "mention", "once", "relay", "dms"],
+        string: &["workspace", "w", "target", "filter", "since", "interval", "outbox", "reconcile"],
         number: &[],
-        defaults: &[("filter", Lit::Str("")), ("format", Lit::Str("jsonl")), ("once", Lit::Bool(false))],
+        defaults: &[("mention", Lit::Bool(false)), ("filter", Lit::Str("")), ("format", Lit::Str("jsonl")), ("once", Lit::Bool(false)), ("interval", Lit::Str("45s")), ("relay", Lit::Bool(true)), ("reconcile", Lit::Str("5m")), ("dms", Lit::Bool(false))],
         choices: &[("format", &["jsonl", "text"])],
-        demanded: &[("target", None)],
+        demanded: &[],
         hidden: &[],
         commands: &[],
         default_command: None,
@@ -2493,8 +2493,10 @@ Commands:
   slack relay                               Set up / check the real-time relay
                                             for `slack stream` (a Cloudflare
                                             Worker)
-  slack watch <target>                      Watch new messages in one Slack
-                                            thread or existing DM
+  slack watch [target]                      Watch new messages in one Slack
+                                            thread or existing DM, or
+                                            (--mention) every @mention of the
+                                            identity
   slack stream                              Print every new message matching
                                             --grep, across all channels the
                                             identity is in (threads included);
@@ -5177,13 +5179,14 @@ Options:
                    users.list never returns them (costs one API call per shared
                    channel)                           [boolean] [default: false]"#,
     // 124
-    r#"slack watch <target>
+    r#"slack watch [target]
 
-Watch new messages in one Slack thread or existing DM
+Watch new messages in one Slack thread or existing DM, or (--mention) every
+@mention of the identity
 
 Positionals:
-  target  Thread permalink, #channel:<ts>, or existing DM (e.g. @alice or D…)
-                                                             [string] [required]
+  target  Thread permalink, #channel:<ts>, or existing DM (e.g. @alice or D…);
+          none with --mention                                           [string]
 
 Options:
       --version    Show version number                                 [boolean]
@@ -5192,9 +5195,29 @@ Options:
                    from inside an agent: name the person with slack @<who>)
                                                                        [boolean]
   -h, --help       Show help                                           [boolean]
+      --mention    Print each message that @mentions this identity (by its user
+                   id), top-level or in a thread, in every conversation it is a
+                   member of                          [boolean] [default: false]
       --filter     Regex matched against message text     [string] [default: ""]
       --format     Output format   [choices: "jsonl", "text"] [default: "jsonl"]
       --since      Replay from this long ago (e.g. 30m)                 [string]
       --once       Scan once and exit (2 if there are no matches)
+                                                      [boolean] [default: false]
+      --interval   With --mention: poll interval (e.g. 30s, 2m)
+                                                       [string] [default: "45s"]
+      --relay      With --mention: use SLACK_RELAY_URL / SLACK_RELAY_TOKEN —
+                   they must be the relay of THIS identity's Slack app;
+                   --no-relay polls only               [boolean] [default: true]
+      --outbox     With --mention: also append each match ({id: "channel:ts",
+                   ...}) to this file and fsync it BEFORE the cursor moves or
+                   the relay is acknowledged — consume the file, not the pipe,
+                   when no mention may be lost                          [string]
+      --reconcile  With --mention: while the relay is connected, poll this
+                   rarely as a safety net; `off` = no polling while it is up (it
+                   still polls every --interval while the relay is down)
+                                                        [string] [default: "5m"]
+      --dms        With --mention: also print every message in the identity's
+                   1:1 DMs (top-level or in a thread), mention or not — for an
+                   identity whose DMs are all meant for its consumer
                                                       [boolean] [default: false]"#,
 ];

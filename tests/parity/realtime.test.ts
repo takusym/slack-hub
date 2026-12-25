@@ -766,6 +766,10 @@ const HANDED_BACK: Route[] = [
   { name: "stream: a state file only JSON.parse words the error of", args: ["stream", "-e", "x", "--once", "--state", "st/s.json"], env: BOT_ENV, fixtures: AUTH, files: { "work/st/s.json": "{not json" }, requests: "some" },
   { name: "watch: a --filter whose error only JavaScriptCore words", args: ["watch", "D00000001", "--filter", "a**"] },
   { name: "watch: \\u{…} without the u flag", args: ["watch", "D00000001", "--filter", "\\u{41}", "--once"] },
+  { name: "watch --mention", args: ["watch", "--mention", "--once"] },
+  { name: "watch --mention --dms --outbox", args: ["watch", "--mention", "--dms", "--outbox", "box.jsonl", "--once"] },
+  { name: "watch --mention with a target", args: ["watch", "D00000001", "--mention", "--once"] },
+  { name: "watch: neither a target nor --mention", args: ["watch", "--since", "bogus"] },
   { name: "tail: a negative --interval", args: ["tail", "#general", "--interval", "-1"] },
 ];
 
